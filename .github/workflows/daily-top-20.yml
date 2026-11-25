@@ -82,8 +82,10 @@ jobs:
 
           tokens = json.loads(os.environ["TRAKT_TOKENS"])
 
+          session = requests.Session()
+
           # ==========================================
-          # SECURITY
+          # SECURITY AND HEADERS
           # ==========================================
 
           def mask(value):
@@ -92,8 +94,6 @@ jobs:
 
           for key in ("access_token", "refresh_token"):
               mask(tokens.get(key))
-
-          session = requests.Session()
 
           github_headers = {
               "Authorization": f"Bearer {GH_TOKEN}",
@@ -119,15 +119,21 @@ jobs:
                   "trakt-api-version": "2",
                   "Content-Type": "application/json",
                   "Accept": "application/json",
-                  "User-Agent": "TraktDailyTop20/4.0"
+                  "User-Agent": "TraktDailyTop20/5.0"
               }
+
+          def positive_id(value):
+              try:
+                  value = int(value)
+                  return value if value > 0 else None
+              except (ValueError, TypeError):
+                  return None
 
           def check(response, operation):
               if not response.ok:
                   raise RuntimeError(
                       f"{operation}: HTTP {response.status_code}"
                   )
-
               return response
 
           def request(method, url, **kwargs):
@@ -168,7 +174,7 @@ jobs:
               raise RuntimeError("API request failed.")
 
           # ==========================================
-          # SECURE TOKEN STORAGE
+          # ENCRYPTED GITHUB TOKEN STORAGE
           # ==========================================
 
           secret_url = (
@@ -231,6 +237,7 @@ jobs:
 
               key_data = get_public_key()
 
+              # Verify secret write access before refresh.
               save_tokens(tokens, key_data)
 
               response = request(
@@ -248,7 +255,7 @@ jobs:
                       "Accept": "application/json",
                       "trakt-api-key": CLIENT_ID,
                       "trakt-api-version": "2",
-                      "User-Agent": "TraktDailyTop20/4.0"
+                      "User-Agent": "TraktDailyTop20/5.0"
                   }
               )
 
@@ -319,7 +326,9 @@ jobs:
           # TRAKT API
           # ==========================================
 
-          def trakt_request(method, path, **kwargs):
+          def trakt_request(
+              method, path, allow_missing=False, **kwargs
+          ):
 
               response = request(
                   method,
@@ -339,21 +348,25 @@ jobs:
                       **kwargs
                   )
 
+              if allow_missing and response.status_code == 404:
+                  return None
+
               return check(
                   response,
                   f"Trakt {method} {path}"
               )
 
           # ==========================================
-          # TMDB API - VALIDATION ONLY
+          # TMDB AVAILABILITY VALIDATION
           # ==========================================
 
-          def tmdb_request(path):
+          def tmdb_request(path, params=None):
 
               response = request(
                   "GET",
                   TMDB_URL + path,
-                  headers=tmdb_headers
+                  headers=tmdb_headers,
+                  params=params
               )
 
               if response.status_code == 404:
@@ -368,11 +381,14 @@ jobs:
               media_type = config["tmdb_type"]
 
               details = tmdb_request(
-                  f"/{media_type}/{tmdb_id}"
+                  f"/{media_type}/{tmdb_id}",
+                  params={
+                      "append_to_response": "external_ids"
+                  }
               )
 
               if not details:
-                  return False, "Metadata unavailable"
+                  return False, "Metadata unavailable", {}
 
               today = datetime.now(
                   timezone.utc
@@ -387,7 +403,7 @@ jobs:
               release = details.get(release_field)
 
               if not release or release > today:
-                  return False, "Not released yet"
+                  return False, "Not released yet", details
 
               if media_type == "tv":
 
@@ -398,18 +414,24 @@ jobs:
                   air_date = episode.get("air_date")
 
                   if not air_date or air_date > today:
-                      return False, "No confirmed aired episode"
+                      return (
+                          False,
+                          "No confirmed aired episode",
+                          details
+                      )
 
               provider_data = tmdb_request(
                   f"/{media_type}/{tmdb_id}/watch/providers"
               )
 
-              if not provider_data:
-                  return False, "Availability unavailable"
+              if provider_data is None:
+                  return (
+                      False,
+                      "Availability unavailable",
+                      details
+                  )
 
-              providers = provider_data.get(
-                  "results", {}
-              )
+              providers = provider_data.get("results", {})
 
               allowed_offers = (
                   "flatrate",
@@ -419,26 +441,150 @@ jobs:
                   "ads"
               )
 
-              countries = []
-
-              for country, offers in providers.items():
-
+              countries = [
+                  country
+                  for country, offers in providers.items()
                   if any(
                       offers.get(kind)
                       for kind in allowed_offers
-                  ):
-                      countries.append(country)
+                  )
+              ]
 
               if not countries:
-                  return False, "No confirmed digital release"
+                  return (
+                      False,
+                      "No confirmed digital release",
+                      details
+                  )
 
-              return True, (
-                  f"Digital availability in "
-                  f"{len(countries)} countries"
+              return (
+                  True,
+                  f"Available in {len(countries)} countries",
+                  details
               )
 
           # ==========================================
-          # JUSTWATCH DAILY GLOBAL CHART
+          # MULTI-ID TRAKT MATCHING
+          # ==========================================
+
+          def resolve_trakt_id(config, tmdb_id, ids, details):
+
+              media_type = config["trakt_type"]
+              plural = config["plural"]
+
+              imdb_id = (
+                  details.get("imdb_id")
+                  or (details.get("external_ids") or {}).get(
+                      "imdb_id"
+                  )
+                  or ids.get("imdb")
+              )
+
+              def verified(media):
+
+                  if not isinstance(media, dict):
+                      return False
+
+                  result_ids = media.get("ids") or {}
+
+                  same_tmdb = (
+                      positive_id(result_ids.get("tmdb"))
+                      == tmdb_id
+                  )
+
+                  same_imdb = bool(
+                      imdb_id
+                      and result_ids.get("imdb") == imdb_id
+                  )
+
+                  return (
+                      positive_id(result_ids.get("trakt"))
+                      is not None
+                      and (same_tmdb or same_imdb)
+                  )
+
+              # Method 1: native Trakt ID supplied by MDBList.
+
+              supplied_trakt_id = positive_id(
+                  ids.get("trakt")
+              )
+
+              if supplied_trakt_id:
+
+                  response = trakt_request(
+                      "GET",
+                      f"/{plural}/{supplied_trakt_id}",
+                      allow_missing=True
+                  )
+
+                  if response is not None:
+
+                      media = response.json()
+
+                      if verified(media):
+                          return (
+                              positive_id(media["ids"]["trakt"]),
+                              "Trakt ID"
+                          )
+
+              # Method 2: TMDB identifier lookup.
+
+              lookups = [("tmdb", tmdb_id)]
+
+              # Method 3: IMDb identifier fallback.
+
+              if imdb_id:
+                  lookups.append(("imdb", imdb_id))
+
+              for id_type, identifier in lookups:
+
+                  response = trakt_request(
+                      "GET",
+                      f"/search/{id_type}/{identifier}",
+                      params={"type": media_type},
+                      allow_missing=True
+                  )
+
+                  if response is None:
+                      continue
+
+                  results = response.json()
+
+                  if not isinstance(results, list):
+                      raise RuntimeError(
+                          "Unexpected Trakt lookup response."
+                      )
+
+                  candidates = []
+
+                  for result in results:
+
+                      if result.get("type") != media_type:
+                          continue
+
+                      media = result.get(media_type, {})
+
+                      if verified(media):
+                          candidates.append(
+                              positive_id(
+                                  media["ids"]["trakt"]
+                              )
+                          )
+
+                  candidates = set(candidates)
+
+                  if len(candidates) == 1:
+                      return (
+                          candidates.pop(),
+                          id_type.upper() + " lookup"
+                      )
+
+              # Do not guess using ambiguous title matches.
+
+              return None, "No verified Trakt match"
+
+          # ==========================================
+          # FETCH JUSTWATCH GLOBAL DAILY CHART
           # ==========================================
 
           def fetch_justwatch_chart(config):
@@ -479,17 +625,17 @@ jobs:
 
               if len(data) < LIMIT:
                   raise RuntimeError(
-                      "Source chart is incomplete. "
+                      "Source chart incomplete. "
                       "Existing list preserved."
                   )
 
-              def get_rank(item):
-                  return int(item["rank"])
-
-              data = sorted(data, key=get_rank)
+              data = sorted(
+                  data,
+                  key=lambda item: int(item["rank"])
+              )
 
               ranks = [
-                  get_rank(item)
+                  int(item["rank"])
                   for item in data
               ]
 
@@ -513,32 +659,25 @@ jobs:
 
                   ids = entry.get("ids") or {}
 
-                  tmdb_id = (
+                  tmdb_id = positive_id(
                       ids.get("tmdb")
                       or entry.get("tmdb_id")
                       or entry.get("tmdbid")
                   )
 
-                  try:
-                      tmdb_id = int(tmdb_id)
+                  if not tmdb_id:
 
-                      if tmdb_id <= 0:
-                          raise ValueError()
-
-                  except (ValueError, TypeError):
                       print(
                           f"EXCLUDED: {title} | "
                           "Missing TMDB identifier"
                       )
+
                       continue
 
-                  if tmdb_id in seen:
-                      continue
-
-                  seen.add(tmdb_id)
-
-                  eligible, reason = validate_availability(
-                      config, tmdb_id
+                  eligible, reason, details = (
+                      validate_availability(
+                          config, tmdb_id
+                      )
                   )
 
                   if not eligible:
@@ -549,15 +688,38 @@ jobs:
 
                       continue
 
+                  trakt_id, match_method = resolve_trakt_id(
+                      config,
+                      tmdb_id,
+                      ids,
+                      details
+                  )
+
+                  if not trakt_id:
+
+                      print(
+                          f"UNMATCHED: {title} | "
+                          f"TMDB ID: {tmdb_id}"
+                      )
+
+                      continue
+
+                  if trakt_id in seen:
+                      continue
+
+                  seen.add(trakt_id)
+
                   selected.append({
-                      "id": tmdb_id,
+                      "id": trakt_id,
+                      "tmdb_id": tmdb_id,
                       "title": title,
-                      "source_rank": get_rank(entry),
-                      "availability": reason
+                      "source_rank": int(entry["rank"])
                   })
 
                   print(
-                      f"ACCEPTED: {title} | {reason}"
+                      f"ACCEPTED: {title} | "
+                      f"{reason} | "
+                      f"Matched via {match_method}"
                   )
 
                   if len(selected) >= LIMIT:
@@ -565,26 +727,21 @@ jobs:
 
               if not selected:
                   raise RuntimeError(
-                      "No eligible titles. "
+                      "No eligible matched titles. "
                       "Existing list preserved."
                   )
 
               if len(selected) < LIMIT:
+
                   print(
                       f"::warning::Only {len(selected)} "
-                      f"eligible titles. No unrelated "
-                      "titles will be added."
+                      "eligible and matched titles."
                   )
 
-              desired = [
-                  entry["id"]
-                  for entry in selected
-              ]
-
-              return selected, desired
+              return selected
 
           # ==========================================
-          # SYNCHRONIZE TRAKT LIST
+          # SYNCHRONIZE PERSONAL TRAKT LIST
           # ==========================================
 
           def synchronize_list(config):
@@ -598,11 +755,12 @@ jobs:
               print(name.upper())
               print("=" * 50)
 
-              chart, desired = fetch_justwatch_chart(
-                  config
-              )
+              chart = fetch_justwatch_chart(config)
 
-              expected_count = len(desired)
+              desired = [
+                  entry["id"]
+                  for entry in chart
+              ]
 
               list_path = f"/users/me/lists/{slug}"
 
@@ -625,6 +783,7 @@ jobs:
               ).get("trakt")
 
               if numeric_id:
+
                   list_path = (
                       f"/users/me/lists/{numeric_id}"
                   )
@@ -657,6 +816,7 @@ jobs:
                       )
 
                       if page >= pages:
+
                           return sorted(
                               items,
                               key=lambda item:
@@ -665,36 +825,34 @@ jobs:
 
                       page += 1
 
-              def tmdb_id(item):
+              def media_id(item):
 
-                  value = item.get(
-                      media_type, {}
-                  ).get(
-                      "ids", {}
-                  ).get("tmdb")
-
-                  try:
-                      return int(value)
-                  except (ValueError, TypeError):
-                      return None
+                  return positive_id(
+                      item.get(
+                          media_type, {}
+                      ).get(
+                          "ids", {}
+                      ).get("trakt")
+                  )
 
               current = get_items()
 
               if any(
                   item.get("type") != media_type
+                  or media_id(item) is None
                   for item in current
               ):
                   raise RuntimeError(
-                      "Unexpected media type in list."
+                      "Unexpected media type or ID in list."
                   )
 
               current_ids = {
-                  tmdb_id(item)
+                  media_id(item)
                   for item in current
               }
 
               # ======================================
-              # ADD NEW ELIGIBLE TITLES
+              # ADD BY NATIVE TRAKT ID
               # ======================================
 
               missing = [
@@ -703,16 +861,18 @@ jobs:
                   if item_id not in current_ids
               ]
 
+              rejected = set()
+
               if missing:
 
-                  trakt_request(
+                  response = trakt_request(
                       "POST",
                       items_path,
                       json={
                           plural: [
                               {
                                   "ids": {
-                                      "tmdb": item_id
+                                      "trakt": item_id
                                   }
                               }
                               for item_id in missing
@@ -720,38 +880,96 @@ jobs:
                       }
                   )
 
+                  result = response.json()
+
+                  not_found = (
+                      result.get("not_found") or {}
+                  ).get(plural, [])
+
+                  for entry in not_found:
+
+                      item_ids = entry.get("ids") or {}
+
+                      rejected_id = positive_id(
+                          item_ids.get("trakt")
+                      )
+
+                      if rejected_id in missing:
+                          rejected.add(rejected_id)
+
                   print(
-                      f"Requested {len(missing)} new titles."
+                      f"Requested {len(missing)} additions."
                   )
+
+                  print(
+                      f"Trakt explicitly rejected "
+                      f"{len(rejected)} titles."
+                  )
+
+              # ======================================
+              # VERIFY SUCCESSFUL ADDITIONS
+              # ======================================
 
               for attempt in range(5):
 
                   current = get_items()
 
                   current_ids = {
-                      tmdb_id(item)
+                      media_id(item)
                       for item in current
                   }
 
-                  if set(desired).issubset(current_ids):
+                  absent = set(desired) - current_ids
+
+                  if not absent or absent.issubset(rejected):
                       break
 
                   if attempt == 4:
+
                       raise RuntimeError(
-                          "Some titles could not be matched "
-                          "on Trakt. Old items not removed."
+                          "Some additions could not be "
+                          "verified and were not explicitly "
+                          "rejected. Old items preserved."
                       )
 
                   time.sleep(3)
 
+              final_chart = []
+
+              for entry in chart:
+
+                  if entry["id"] in current_ids:
+
+                      final_chart.append(entry)
+
+                  else:
+
+                      print(
+                          f"SKIPPED BY TRAKT: "
+                          f"{entry['title']}"
+                      )
+
+              desired = [
+                  entry["id"]
+                  for entry in final_chart
+              ]
+
+              expected_count = len(desired)
+
+              if not desired:
+                  raise RuntimeError(
+                      "No synchronized titles. "
+                      "Existing list preserved."
+                  )
+
               # ======================================
-              # REMOVE OLD AND INELIGIBLE TITLES
+              # REMOVE OUTDATED TITLES
               # ======================================
 
               outdated = [
                   item
                   for item in current
-                  if tmdb_id(item) not in desired
+                  if media_id(item) not in desired
               ]
 
               if outdated:
@@ -763,9 +981,7 @@ jobs:
                           plural: [
                               {
                                   "ids": {
-                                      "trakt": item[
-                                          media_type
-                                      ]["ids"]["trakt"]
+                                      "trakt": media_id(item)
                                   }
                               }
                               for item in outdated
@@ -788,13 +1004,14 @@ jobs:
                   if (
                       len(current) == expected_count
                       and {
-                          tmdb_id(item)
+                          media_id(item)
                           for item in current
                       } == set(desired)
                   ):
                       break
 
                   if attempt == 4:
+
                       raise RuntimeError(
                           "List content verification failed."
                       )
@@ -802,21 +1019,21 @@ jobs:
                   time.sleep(3)
 
               # ======================================
-              # PRESERVE JUSTWATCH RANKING
+              # PRESERVE EXACT JUSTWATCH ORDER
               # ======================================
 
-              item_ids = {
-                  tmdb_id(item): item["id"]
+              list_item_ids = {
+                  media_id(item): item["id"]
                   for item in current
               }
 
               ranking = [
-                  item_ids[item_id]
+                  list_item_ids[item_id]
                   for item_id in desired
               ]
 
               if [
-                  tmdb_id(item)
+                  media_id(item)
                   for item in current
               ] != desired:
 
@@ -829,7 +1046,7 @@ jobs:
                   print("Updated JustWatch ranking.")
 
               # ======================================
-              # VERIFY FINAL ORDER
+              # FINAL RANKING VERIFICATION
               # ======================================
 
               for attempt in range(5):
@@ -837,7 +1054,7 @@ jobs:
                   final_items = get_items()
 
                   if [
-                      tmdb_id(item)
+                      media_id(item)
                       for item in final_items
                   ] == desired:
                       break
@@ -850,14 +1067,15 @@ jobs:
                   time.sleep(3)
 
               # ======================================
-              # PRINT RESULTS
+              # PRINT FINAL RESULTS
               # ======================================
 
               print("\n" + name.upper())
               print("-" * 50)
 
               for position, entry in enumerate(
-                  chart, start=1
+                  final_chart,
+                  start=1
               ):
 
                   print(
@@ -878,7 +1096,7 @@ jobs:
           # MAIN EXECUTION
           # ==========================================
 
-          print("Starting JustWatch synchronization.")
+          print("Starting JustWatch synchronization v5.0.")
 
           check_token_expiration()
 
@@ -902,10 +1120,11 @@ jobs:
 
                   failed.append(config["name"])
 
-                  if isinstance(error, RuntimeError):
-                      message = str(error)
-                  else:
-                      message = type(error).__name__
+                  message = (
+                      str(error)
+                      if isinstance(error, RuntimeError)
+                      else type(error).__name__
+                  )
 
                   print(
                       f"ERROR: {config['name']}: {message}"
