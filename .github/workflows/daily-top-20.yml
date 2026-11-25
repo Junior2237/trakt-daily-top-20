@@ -1,4 +1,4 @@
-name: Today's Top 20 TV Shows
+name: Today's Top 20 Movies and TV Shows
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   synchronize:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Install dependencies
@@ -27,6 +27,7 @@ jobs:
           TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
           TRAKT_TOKENS: ${{ secrets.TRAKT_TOKENS }}
           GH_SECRETS_TOKEN: ${{ secrets.GH_SECRETS_TOKEN }}
+
         run: |
           python3 <<'PY'
           import os
@@ -36,10 +37,29 @@ jobs:
           import requests
           from nacl.public import PublicKey, SealedBox
 
+          # ==========================================
           # CONFIGURATION
+          # ==========================================
+
           REPOSITORY = "Junior2237/trakt-daily-top-20"
-          LIST_SLUG = "today-s-top-20-tv-shows"
           LIMIT = 20
+
+          LISTS = [
+              {
+                  "name": "Today's Top 20 TV Shows",
+                  "slug": "today-s-top-20-tv-shows",
+                  "tmdb_type": "tv",
+                  "trakt_type": "show",
+                  "trakt_plural": "shows"
+              },
+              {
+                  "name": "Today's Top 20 Movies",
+                  "slug": "today-s-top-20-movies",
+                  "tmdb_type": "movie",
+                  "trakt_type": "movie",
+                  "trakt_plural": "movies"
+              }
+          ]
 
           TMDB_URL = "https://api.themoviedb.org/3"
           TRAKT_URL = "https://api.trakt.tv"
@@ -51,6 +71,10 @@ jobs:
           GH_TOKEN = os.environ["GH_SECRETS_TOKEN"].strip()
 
           tokens = json.loads(os.environ["TRAKT_TOKENS"])
+
+          # ==========================================
+          # SECURITY
+          # ==========================================
 
           def mask(value):
               if value:
@@ -77,7 +101,7 @@ jobs:
                   "trakt-api-version": "2",
                   "Content-Type": "application/json",
                   "Accept": "application/json",
-                  "User-Agent": "TraktDailyTop20/1.0"
+                  "User-Agent": "TraktDailyTop20/2.0"
               }
 
           def check(response, operation):
@@ -87,34 +111,10 @@ jobs:
                   )
               return response
 
-          # FETCH TMDB DAILY TOP 20
-          print("Fetching TMDB daily trending TV shows...")
-
-          response = requests.get(
-              f"{TMDB_URL}/trending/tv/day",
-              headers=tmdb_headers,
-              params={"language": "en-US"},
-              timeout=30
-          )
-
-          check(response, "TMDB request")
-
-          trending = response.json().get("results", [])[:LIMIT]
-
-          if len(trending) != LIMIT:
-              raise RuntimeError(
-                  "TMDB returned fewer than 20 shows. "
-                  "Existing list preserved."
-              )
-
-          desired = [show["id"] for show in trending]
-
-          if len(set(desired)) != LIMIT:
-              raise RuntimeError("Duplicate TMDB IDs detected.")
-
-          print(f"Retrieved {len(trending)} trending shows.")
-
+          # ==========================================
           # GITHUB ENCRYPTED SECRET STORAGE
+          # ==========================================
+
           secret_url = (
               f"{GITHUB_URL}/repos/{REPOSITORY}"
               "/actions/secrets"
@@ -126,7 +126,11 @@ jobs:
                   headers=github_headers,
                   timeout=30
               )
-              return check(response, "GitHub public key").json()
+
+              return check(
+                  response,
+                  "GitHub public key"
+              ).json()
 
           def save_tokens(data, key_data):
               public_key = PublicKey(
@@ -153,7 +157,10 @@ jobs:
 
               check(response, "GitHub token storage")
 
+          # ==========================================
           # AUTOMATIC TRAKT TOKEN RENEWAL
+          # ==========================================
+
           refreshed = False
 
           def refresh_tokens():
@@ -168,8 +175,9 @@ jobs:
 
               key_data = get_public_key()
 
-              # Verify write permission before consuming
-              # the single-use refresh token.
+              # Check write access before consuming
+              # the current single-use refresh token.
+
               save_tokens(tokens, key_data)
 
               response = requests.post(
@@ -185,12 +193,13 @@ jobs:
                       "Accept": "application/json",
                       "trakt-api-key": CLIENT_ID,
                       "trakt-api-version": "2",
-                      "User-Agent": "TraktDailyTop20/1.0"
+                      "User-Agent": "TraktDailyTop20/2.0"
                   },
                   timeout=30
               )
 
               check(response, "Trakt token renewal")
+
               new_tokens = response.json()
 
               for key in ("access_token", "refresh_token"):
@@ -206,17 +215,18 @@ jobs:
 
               new_tokens["_saved_at"] = int(time.time())
 
-              # Persist new credentials immediately.
               for attempt in range(3):
                   try:
                       save_tokens(new_tokens, key_data)
                       break
+
                   except Exception:
                       if attempt == 2:
                           raise RuntimeError(
                               "New tokens could not be saved. "
                               "Reauthorization may be required."
                           )
+
                       time.sleep(3)
 
               tokens = new_tokens
@@ -224,25 +234,41 @@ jobs:
 
               print("Trakt authorization renewed and saved.")
 
-          try:
-              issued_at = float(
-                  tokens.get("_saved_at")
-                  or tokens.get("created_at")
-                  or 0
+          def check_token_expiration():
+              try:
+                  issued_at = float(
+                      tokens.get("_saved_at")
+                      or tokens.get("created_at")
+                      or 0
+                  )
+
+              except (ValueError, TypeError):
+                  issued_at = 0
+
+              expires_in = int(
+                  tokens.get("expires_in", 604800)
               )
-          except (ValueError, TypeError):
-              issued_at = 0
 
-          expires_in = int(tokens.get("expires_in", 604800))
+              # Refresh before expiration.
+              refresh_margin = min(
+                  172800,
+                  expires_in // 4
+              )
 
-          if (
-              not issued_at
-              or time.time() >= issued_at + expires_in - 172800
-          ):
-              refresh_tokens()
+              if (
+                  not issued_at
+                  or time.time() >= (
+                      issued_at + expires_in - refresh_margin
+                  )
+              ):
+                  refresh_tokens()
 
+          # ==========================================
           # TRAKT API REQUESTS
+          # ==========================================
+
           def trakt_request(method, path, **kwargs):
+
               response = requests.request(
                   method,
                   TRAKT_URL + path,
@@ -251,7 +277,8 @@ jobs:
                   **kwargs
               )
 
-              if response.status_code == 401 and method == "GET":
+              if response.status_code == 401:
+
                   refresh_tokens()
 
                   response = requests.request(
@@ -262,190 +289,399 @@ jobs:
                       **kwargs
                   )
 
-              return check(response, f"Trakt {method} {path}")
+              return check(
+                  response,
+                  f"Trakt {method} {path}"
+              )
 
-          # LOCATE THE EXACT PERSONAL LIST
-          list_path = f"/users/me/lists/{LIST_SLUG}"
+          # ==========================================
+          # FETCH TMDB DAILY TRENDING
+          # ==========================================
 
-          metadata = trakt_request("GET", list_path).json()
+          def fetch_trending(config):
 
-          if metadata.get("name") != "Today's Top 20 TV Shows":
-              raise RuntimeError("Unexpected Trakt list name.")
+              media_type = config["tmdb_type"]
 
-          if metadata.get("privacy") != "public":
-              raise RuntimeError("Trakt list must be public.")
+              print(
+                  f"Fetching TMDB daily trending {media_type}..."
+              )
 
-          numeric_id = metadata.get("ids", {}).get("trakt")
+              response = requests.get(
+                  f"{TMDB_URL}/trending/{media_type}/day",
+                  headers=tmdb_headers,
+                  params={"language": "en-US"},
+                  timeout=30
+              )
 
-          if numeric_id:
-              list_path = f"/users/me/lists/{numeric_id}"
+              check(response, "TMDB trending request")
 
-          items_path = list_path + "/items"
+              trending = response.json().get(
+                  "results", []
+              )[:LIMIT]
 
-          def get_items():
-              page = 1
-              items = []
-
-              while True:
-                  response = trakt_request(
-                      "GET",
-                      items_path,
-                      params={"page": page, "limit": 100}
+              if len(trending) != LIMIT:
+                  raise RuntimeError(
+                      f"TMDB returned fewer than {LIMIT} items. "
+                      "Existing list preserved."
                   )
 
-                  items.extend(response.json())
+              desired = [item["id"] for item in trending]
 
-                  total_pages = int(
-                      response.headers.get(
-                          "X-Pagination-Page-Count", 1
-                      )
+              if len(set(desired)) != LIMIT:
+                  raise RuntimeError(
+                      "Duplicate TMDB IDs detected."
                   )
 
-                  if page >= total_pages:
-                      return sorted(
-                          items,
-                          key=lambda item: item.get("rank", 0)
-                      )
+              print(
+                  f"Retrieved {len(trending)} trending items."
+              )
 
-                  page += 1
+              return trending, desired
 
-          def tmdb_id(item):
-              return item.get("show", {}).get(
+          # ==========================================
+          # SYNCHRONIZE INDIVIDUAL LIST
+          # ==========================================
+
+          def synchronize_list(config):
+
+              name = config["name"]
+              slug = config["slug"]
+              media_type = config["trakt_type"]
+              plural = config["trakt_plural"]
+
+              print("\n" + "=" * 50)
+              print(name.upper())
+              print("=" * 50)
+
+              trending, desired = fetch_trending(config)
+
+              list_path = f"/users/me/lists/{slug}"
+
+              metadata = trakt_request(
+                  "GET",
+                  list_path
+              ).json()
+
+              if metadata.get("name") != name:
+                  raise RuntimeError(
+                      "Unexpected Trakt list name."
+                  )
+
+              if metadata.get("privacy") != "public":
+                  raise RuntimeError(
+                      f"{name} must be public."
+                  )
+
+              numeric_id = metadata.get(
                   "ids", {}
-              ).get("tmdb")
+              ).get("trakt")
 
-          current = get_items()
-
-          if any(item.get("type") != "show" for item in current):
-              raise RuntimeError(
-                  "List contains non-TV items. "
-                  "Remove them manually before synchronization."
-              )
-
-          current_ids = {tmdb_id(item) for item in current}
-
-          # ADD NEW SHOWS BEFORE REMOVING OLD ONES
-          missing = [
-              show_id
-              for show_id in desired
-              if show_id not in current_ids
-          ]
-
-          if missing:
-              trakt_request(
-                  "POST",
-                  items_path,
-                  json={
-                      "shows": [
-                          {"ids": {"tmdb": show_id}}
-                          for show_id in missing
-                      ]
-                  }
-              )
-
-              print(f"Requested addition of {len(missing)} shows.")
-
-          # WAIT FOR TRAKT TO REFLECT NEW ITEMS
-          for attempt in range(4):
-              current = get_items()
-              current_ids = {tmdb_id(item) for item in current}
-
-              if set(desired).issubset(current_ids):
-                  break
-
-              if attempt == 3:
-                  raise RuntimeError(
-                      "Some TMDB shows could not be matched "
-                      "on Trakt. Old shows were not removed."
+              if numeric_id:
+                  list_path = (
+                      f"/users/me/lists/{numeric_id}"
                   )
 
-              time.sleep(3)
+              items_path = list_path + "/items"
 
-          # REMOVE OUTDATED TITLES
-          outdated = [
-              item for item in current
-              if tmdb_id(item) not in desired
-          ]
+              def get_items():
 
-          if outdated:
-              trakt_request(
-                  "POST",
-                  items_path + "/remove",
-                  json={
-                      "shows": [
-                          {
-                              "ids": {
-                                  "trakt": item["show"]["ids"]["trakt"]
-                              }
+                  page = 1
+                  items = []
+
+                  while True:
+
+                      response = trakt_request(
+                          "GET",
+                          items_path,
+                          params={
+                              "page": page,
+                              "limit": 100
                           }
-                          for item in outdated
-                      ]
-                  }
-              )
+                      )
 
-              print(f"Removed {len(outdated)} outdated shows.")
+                      items.extend(response.json())
 
-          # VERIFY CONTENTS BEFORE REORDERING
-          for attempt in range(4):
+                      total_pages = int(
+                          response.headers.get(
+                              "X-Pagination-Page-Count",
+                              1
+                          )
+                      )
+
+                      if page >= total_pages:
+                          return sorted(
+                              items,
+                              key=lambda item: item.get(
+                                  "rank", 0
+                              )
+                          )
+
+                      page += 1
+
+              def tmdb_id(item):
+
+                  return item.get(
+                      media_type, {}
+                  ).get(
+                      "ids", {}
+                  ).get("tmdb")
+
               current = get_items()
 
-              if (
-                  len(current) == LIMIT
-                  and {tmdb_id(item) for item in current}
-                      == set(desired)
+              if any(
+                  item.get("type") != media_type
+                  for item in current
               ):
-                  break
-
-              if attempt == 3:
                   raise RuntimeError(
-                      "List contents could not be verified."
+                      "Unexpected media type in list."
                   )
 
-              time.sleep(3)
+              current_ids = {
+                  tmdb_id(item)
+                  for item in current
+              }
 
-          # PRESERVE EXACT TMDB RANKINGS
-          item_ids = {
-              tmdb_id(item): item["id"]
-              for item in current
-          }
+              # ======================================
+              # ADD NEW TITLES
+              # ======================================
 
-          ranking = [
-              item_ids[show_id]
-              for show_id in desired
-          ]
+              missing = [
+                  item_id
+                  for item_id in desired
+                  if item_id not in current_ids
+              ]
 
-          if [tmdb_id(item) for item in current] != desired:
-              trakt_request(
-                  "POST",
-                  items_path + "/reorder",
-                  json={"rank": ranking}
-              )
+              if missing:
 
-          # VERIFY FINAL RANKINGS
-          for attempt in range(4):
-              final_items = get_items()
+                  trakt_request(
+                      "POST",
+                      items_path,
+                      json={
+                          plural: [
+                              {
+                                  "ids": {
+                                      "tmdb": item_id
+                                  }
+                              }
+                              for item_id in missing
+                          ]
+                      }
+                  )
+
+                  print(
+                      f"Requested addition of "
+                      f"{len(missing)} new titles."
+                  )
+
+              # Confirm new titles were matched
+              # before removing old titles.
+
+              for attempt in range(5):
+
+                  current = get_items()
+
+                  current_ids = {
+                      tmdb_id(item)
+                      for item in current
+                  }
+
+                  if set(desired).issubset(current_ids):
+                      break
+
+                  if attempt == 4:
+                      raise RuntimeError(
+                          "Some TMDB titles could not be "
+                          "matched on Trakt. Existing "
+                          "titles were not removed."
+                      )
+
+                  time.sleep(3)
+
+              # ======================================
+              # REMOVE OUTDATED TITLES
+              # ======================================
+
+              outdated = [
+                  item
+                  for item in current
+                  if tmdb_id(item) not in desired
+              ]
+
+              if outdated:
+
+                  trakt_request(
+                      "POST",
+                      items_path + "/remove",
+                      json={
+                          plural: [
+                              {
+                                  "ids": {
+                                      "trakt": item[
+                                          media_type
+                                      ]["ids"]["trakt"]
+                                  }
+                              }
+                              for item in outdated
+                          ]
+                      }
+                  )
+
+                  print(
+                      f"Removed {len(outdated)} "
+                      "outdated titles."
+                  )
+
+              # ======================================
+              # VERIFY LIST CONTENTS
+              # ======================================
+
+              for attempt in range(5):
+
+                  current = get_items()
+
+                  if (
+                      len(current) == LIMIT
+                      and {
+                          tmdb_id(item)
+                          for item in current
+                      } == set(desired)
+                  ):
+                      break
+
+                  if attempt == 4:
+                      raise RuntimeError(
+                          "List contents could not "
+                          "be verified."
+                      )
+
+                  time.sleep(3)
+
+              # ======================================
+              # PRESERVE EXACT TMDB RANKING
+              # ======================================
+
+              item_ids = {
+                  tmdb_id(item): item["id"]
+                  for item in current
+              }
+
+              ranking = [
+                  item_ids[item_id]
+                  for item_id in desired
+              ]
 
               if [
-                  tmdb_id(item) for item in final_items
-              ] == desired:
-                  break
+                  tmdb_id(item)
+                  for item in current
+              ] != desired:
 
-              if attempt == 3:
-                  raise RuntimeError(
-                      "Final ranking verification failed."
+                  trakt_request(
+                      "POST",
+                      items_path + "/reorder",
+                      json={"rank": ranking}
                   )
 
-              time.sleep(3)
+                  print("Updated list ranking.")
 
-          print("\nTODAY'S TOP 20 TV SHOWS")
-          print("=" * 40)
+              # ======================================
+              # VERIFY FINAL RANKINGS
+              # ======================================
 
-          for rank, show in enumerate(trending, start=1):
-              print(f"{rank:02d}. {show['name']}")
+              for attempt in range(5):
 
-          print("\nSUCCESS: Trakt Top 20 synchronized.")
-          print("Source: TMDB Daily Trending TV")
-          print("Total shows: 20")
-          print("Ranking verified: YES")
+                  final_items = get_items()
+
+                  if [
+                      tmdb_id(item)
+                      for item in final_items
+                  ] == desired:
+                      break
+
+                  if attempt == 4:
+                      raise RuntimeError(
+                          "Final ranking verification "
+                          "failed."
+                      )
+
+                  time.sleep(3)
+
+              # ======================================
+              # DISPLAY FINAL RESULTS
+              # ======================================
+
+              print("\n" + name.upper())
+              print("-" * 50)
+
+              for rank, item in enumerate(
+                  trending,
+                  start=1
+              ):
+
+                  title = (
+                      item.get("title")
+                      or item.get("name")
+                      or "Unknown title"
+                  )
+
+                  print(f"{rank:02d}. {title}")
+
+              print(f"\nSUCCESS: {name}")
+              print(f"Total titles: {LIMIT}")
+              print("Ranking verified: YES")
+
+          # ==========================================
+          # MAIN EXECUTION
+          # ==========================================
+
+          print("Starting daily TMDB synchronization.")
+
+          check_token_expiration()
+
+          successful = []
+          failed = []
+
+          for config in LISTS:
+
+              try:
+
+                  synchronize_list(config)
+                  successful.append(config["name"])
+
+              except Exception as error:
+
+                  failed.append(config["name"])
+
+                  print(
+                      f"ERROR: {config['name']}: {error}"
+                  )
+
+          # ==========================================
+          # FINAL SUMMARY
+          # ==========================================
+
+          print("\n" + "=" * 50)
+          print("SYNCHRONIZATION SUMMARY")
+          print("=" * 50)
+
+          for name in successful:
+              print(f"SUCCESS: {name}")
+
+          for name in failed:
+              print(f"FAILED: {name}")
+
+          print(
+              f"\nLists synchronized: "
+              f"{len(successful)}/{len(LISTS)}"
+          )
+
+          print(
+              f"Total titles verified: "
+              f"{len(successful) * LIMIT}"
+          )
+
+          if failed:
+              raise SystemExit(1)
+
+          print("\nALL LISTS SYNCHRONIZED SUCCESSFULLY.")
 
           PY
