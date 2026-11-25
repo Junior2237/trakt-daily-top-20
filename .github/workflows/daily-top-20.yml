@@ -3,7 +3,7 @@ name: Today's Top 20 Movies and TV Shows
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 6 * * *"
+    - cron: "17 */4 * * *"
 
 permissions:
   contents: read
@@ -1196,12 +1196,13 @@ jobs:
           # MAIN EXECUTION
           # ==========================================
 
-          print("Starting JustWatch Top 20 v6.0")
+          print("Starting JustWatch Top 20 v6.1")
 
           print("Primary source: Global Daily")
           print("Fallback 1: Global Weekly")
           print("Fallback 2: Global Monthly")
           print("Strict list size: 20")
+          print("Automatic refresh: Every 4 hours")
 
           check_token_expiration()
 
@@ -1265,6 +1266,7 @@ jobs:
 
           print("Source: JustWatch Global")
           print("Ranking priority: Daily > Weekly > Monthly")
+          print("Refresh interval: 4 hours")
 
           if failed:
               raise SystemExit(1)
