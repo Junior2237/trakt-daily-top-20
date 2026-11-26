@@ -425,6 +425,31 @@ jobs:
                           details
                       )
 
+              # Movies must have a raster title logo compatible with Rex.
+              # Check all image languages, as the Rex module does on fallback.
+              if media_type == "movie":
+
+                  gallery = tmdb_request(
+                      f"/{media_type}/{tmdb_id}/images"
+                  )
+
+                  if gallery is None:
+                      return False, "Logo data unavailable", details
+
+                  logos = gallery.get("logos") or []
+
+                  has_logo = any(
+                      isinstance(logo, dict)
+                      and isinstance(logo.get("file_path"), str)
+                      and logo["file_path"].startswith("/")
+                      and not logo["file_path"].startswith("//")
+                      and logo["file_path"].lower().endswith(".png")
+                      for logo in logos
+                  )
+
+                  if not has_logo:
+                      return False, "No compatible TMDB title logo", details
+
               provider_data = tmdb_request(
                   f"/{media_type}/{tmdb_id}/watch/providers"
               )
@@ -1196,12 +1221,13 @@ jobs:
           # MAIN EXECUTION
           # ==========================================
 
-          print("Starting JustWatch Top 20 v6.1")
+          print("Starting JustWatch Top 20 v6.2")
 
           print("Primary source: Global Daily")
           print("Fallback 1: Global Weekly")
           print("Fallback 2: Global Monthly")
           print("Strict list size: 20")
+          print("Movie eligibility: TMDB PNG title logo required")
           print("Automatic refresh: Every 4 hours")
 
           check_token_expiration()
