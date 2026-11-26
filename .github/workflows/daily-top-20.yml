@@ -385,6 +385,16 @@ jobs:
 
               media_type = config["tmdb"]
 
+              # Temporary Rex rendering compatibility exclusions. These titles
+              # passed TMDB metadata checks but rendered printed posters in Rex.
+              # Remove an ID only after its clean artwork is verified in Rex.
+              rex_incompatible_artwork = {
+                  13963: "The Last Waltz (1978)",
+                  9089: "Home for the Holidays (1995)",
+              }
+              if media_type == "movie" and tmdb_id in rex_incompatible_artwork:
+                  return False, "Known Rex artwork incompatibility", {}
+
               details = tmdb_request(
                   f"/{media_type}/{tmdb_id}",
                   params={
@@ -1260,13 +1270,14 @@ jobs:
           # MAIN EXECUTION
           # ==========================================
 
-          print("Starting JustWatch Top 20 v6.3")
+          print("Starting JustWatch Top 20 v6.4")
 
           print("Primary source: Global Daily")
           print("Fallback 1: Global Weekly")
           print("Fallback 2: Global Monthly")
           print("Strict list size: 20")
           print("Movie eligibility: TMDB PNG title logo and textless rail artwork required")
+          print("Known Rex artwork exclusions: TMDB 13963, 9089")
           print("Automatic refresh: Every 4 hours")
 
           check_token_expiration()
