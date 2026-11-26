@@ -11,24 +11,39 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Install dependencies
+        run: python3 -m pip install requests
       - name: Inspect three titles (read only)
         env:
           TMDB_READ_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
         run: |
           python3 <<'PY'
-          import os, json, urllib.request, urllib.parse
-          token = os.environ["TMDB_READ_TOKEN"]
+          import os, time, requests
+          token = os.environ["TMDB_READ_TOKEN"].strip()
+          if not token:
+              raise SystemExit("TMDB_READ_TOKEN is empty.")
+          headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
           def get(path, **params):
-              req = urllib.request.Request(
-                  "https://api.themoviedb.org/3/" + path + ("?" + urllib.parse.urlencode(params) if params else ""),
-                  headers={"Authorization": "Bearer " + token, "Accept": "application/json"}
-              )
-              try:
-                  with urllib.request.urlopen(req, timeout=15) as response:
-                      return json.load(response)
-              except Exception as e:
-                  print("TMDB request failed:", path, type(e).__name__, getattr(e,"code",""))
-                  return {}
+              for attempt in range(3):
+                  try:
+                      response = requests.get(
+                          "https://api.themoviedb.org/3/" + path,
+                          headers=headers, params=params, timeout=20
+                      )
+                      if response.status_code == 429 or response.status_code >= 500:
+                          time.sleep(attempt + 1)
+                          continue
+                      if response.status_code != 200:
+                          print("TMDB HTTP error:", path, response.status_code)
+                          raise SystemExit("Artwork audit stopped: TMDB returned an error.")
+                      data = response.json()
+                      if not isinstance(data, dict):
+                          raise SystemExit("Artwork audit stopped: unexpected TMDB response.")
+                      return data
+                  except (requests.RequestException, ValueError) as e:
+                      print("TMDB request failed:", path, type(e).__name__)
+                      time.sleep(attempt + 1)
+              raise SystemExit("Artwork audit stopped: no successful TMDB response after retries.")
           def describe(images, kind):
               clean = [x for x in images if x.get("iso_639_1") is None]
               if kind == "logos":
