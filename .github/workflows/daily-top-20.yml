@@ -450,6 +450,45 @@ jobs:
                   if not has_logo:
                       return False, "No compatible TMDB title logo", details
 
+                  # Require an image that the custom rail can use with the
+                  # separate title logo. Match the daily Rex artwork selector.
+                  primary_backdrop = details.get("backdrop_path")
+                  standard_poster = details.get("poster_path")
+
+                  def clean_image(image):
+                      if not isinstance(image, dict):
+                          return False
+                      path = image.get("file_path")
+                      return (
+                          "iso_639_1" in image
+                          and image["iso_639_1"] is None
+                          and isinstance(path, str)
+                          and len(path) > 1
+                          and path.startswith("/")
+                          and not path.startswith("//")
+                          and isinstance(image.get("width"), (int, float))
+                          and isinstance(image.get("height"), (int, float))
+                          and image["width"] > 0
+                          and image["height"] > 0
+                      )
+
+                  has_clean_portrait = any(
+                      clean_image(image)
+                      and image["height"] > image["width"]
+                      and image["file_path"] != primary_backdrop
+                      for image in (gallery.get("posters") or [])
+                  )
+
+                  has_clean_backdrop = any(
+                      clean_image(image)
+                      and image["file_path"] != primary_backdrop
+                      and image["file_path"] != standard_poster
+                      for image in (gallery.get("backdrops") or [])
+                  )
+
+                  if not (has_clean_portrait or has_clean_backdrop):
+                      return False, "No compatible textless rail artwork", details
+
               provider_data = tmdb_request(
                   f"/{media_type}/{tmdb_id}/watch/providers"
               )
@@ -1221,13 +1260,13 @@ jobs:
           # MAIN EXECUTION
           # ==========================================
 
-          print("Starting JustWatch Top 20 v6.2")
+          print("Starting JustWatch Top 20 v6.3")
 
           print("Primary source: Global Daily")
           print("Fallback 1: Global Weekly")
           print("Fallback 2: Global Monthly")
           print("Strict list size: 20")
-          print("Movie eligibility: TMDB PNG title logo required")
+          print("Movie eligibility: TMDB PNG title logo and textless rail artwork required")
           print("Automatic refresh: Every 4 hours")
 
           check_token_expiration()
