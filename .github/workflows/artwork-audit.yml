@@ -1,0 +1,58 @@
+name: Rex Artwork Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect three titles (read only)
+        env:
+          TMDB_READ_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+        run: |
+          python3 <<'PY'
+          import os, json, urllib.request, urllib.parse
+          token = os.environ["TMDB_READ_TOKEN"]
+          def get(path, **params):
+              req = urllib.request.Request(
+                  "https://api.themoviedb.org/3/" + path + ("?" + urllib.parse.urlencode(params) if params else ""),
+                  headers={"Authorization": "Bearer " + token, "Accept": "application/json"}
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as response:
+                      return json.load(response)
+              except Exception as e:
+                  print("TMDB request failed:", path, type(e).__name__, getattr(e,"code",""))
+                  return {}
+          def describe(images, kind):
+              clean = [x for x in images if x.get("iso_639_1") is None]
+              if kind == "logos":
+                  clean = [x for x in images if str(x.get("file_path","")).lower().endswith(".png")]
+              clean.sort(key=lambda x: ((x.get("iso_639_1")=="en") if kind=="logos" else False, (x.get("width") or 0)*(x.get("height") or 0)), reverse=True)
+              print(kind, "total:",len(images),"eligible:",len(clean))
+              for x in clean[:12]:
+                  print(" ", x.get("file_path"), x.get("width"), "x", x.get("height"), "language:",x.get("iso_639_1"),"votes:",x.get("vote_count"))
+          for kind, tid in [("movie",13963),("movie",9089),("tv",244447)]:
+              print("\nAUDIT",kind,tid)
+              details = get(f"{kind}/{tid}",language="en-US",append_to_response="images",include_image_language="en,null")
+              print("Title:",details.get("title") or details.get("name"))
+              print("Default poster:",details.get("poster_path"),"default backdrop:",details.get("backdrop_path"))
+              images = details.get("images") or {}
+              print("APPENDED GALLERY")
+              for field in ("posters","backdrops","logos"):
+                  describe(images.get(field) or [],field)
+              gallery = get(f"{kind}/{tid}/images")
+              print("ALL LANGUAGES")
+              for field in ("posters","backdrops","logos"):
+                  describe(gallery.get(field) or [],field)
+              if kind == "tv":
+                  for ep in (1,2):
+                      episode = get(f"tv/{tid}/season/1/episode/{ep}",language="en-US",append_to_response="images")
+                      print("EPISODE",ep,"default still:",episode.get("still_path"))
+                      describe((episode.get("images") or {}).get("stills") or [],"stills")
+          PY
