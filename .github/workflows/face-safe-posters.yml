@@ -474,6 +474,120 @@ jobs:
           def links(paths, label):
               return " · ".join(f"[{label} {i+1}]({CDN}{p})" for i,p in enumerate(paths)) or "None"
 
+          # One-time comparison of the pixels actually delivered to oversized Rex
+          # cards. Unlike native-resolution audits, no size threshold or failed
+          # quality test can remove any existing title or layout.
+          DISPLAY_AUDIT_VERSION=1
+          DISPLAY_AUDIT_BATCH=10
+
+          def display_detail(gray):
+              if gray is None or gray.ndim!=2 or min(gray.shape)<100:
+                  return None
+              h,w=gray.shape
+              # Match the center crop of the 4:5 oversized card. Compute
+              # at the common delivered scale, never upscale a smaller image.
+              ch=min(h,round(w/.8))
+              y=(h-ch)//2
+              gray=gray[y:y+ch,:]
+              scale=min(1,780/w)
+              if scale<1:
+                  gray=cv2.resize(gray,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+              # Light prefilter suppresses JPEG noise and isolated grain.
+              g=cv2.GaussianBlur(gray,(3,3),.65).astype(np.float32)/255
+              b=cv2.GaussianBlur(g,(0,0),1.8)
+              def energy(a):
+                  x=cv2.Sobel(a,cv2.CV_32F,1,0,ksize=3)/8
+                  y=cv2.Sobel(a,cv2.CV_32F,0,1,ksize=3)/8
+                  return np.sqrt(x*x+y*y)
+              e=energy(g)
+              eb=energy(b)
+              threshold=max(.018,float(np.percentile(e,80)))
+              mask=e>=threshold
+              if int(mask.sum())<max(100,int(e.size*.002)):
+                  return None
+              # Ratio measures edge definition independently of raw contrast;
+              # avoid a saturated 0..1 sharpness score.
+              acuity=float(np.median(e[mask]/np.maximum(eb[mask],.008)))
+              strength=float(np.percentile(e[mask],60))
+              return {"score":round(acuity,5),"edgeStrength":round(strength,5),"width":int(w),"height":int(h)}
+
+          @lru_cache(maxsize=512)
+          def rendered_detail(path):
+              try:
+                  r=requests.get("https://image.tmdb.org/t/p/w780"+path,timeout=15)
+                  r.raise_for_status()
+                  gray=cv2.imdecode(np.frombuffer(r.content,dtype=np.uint8),cv2.IMREAD_GRAYSCALE)
+                  return display_detail(gray)
+              except (requests.RequestException,cv2.error,ValueError,TypeError):
+                  return None
+
+          def better_display(old,new):
+              return bool(old and new and new["score"]>=old["score"]*1.15 and new["score"]-old["score"]>=.12 and new["edgeStrength"]>=old["edgeStrength"]*.85)
+
+          # Blur control: identical artwork with added blur must not be upgraded.
+          test_img=np.full((1170,780),30,np.uint8)
+          for x in range(40,760,40):
+              cv2.line(test_img,(x,20),(x,1150),220,4)
+          assert display_detail(test_img)["score"]>display_detail(cv2.GaussianBlur(test_img,(0,0),3))["score"]
+          assert not better_display({"score":2.0,"edgeStrength":.1},{"score":2.1,"edgeStrength":.1})
+          assert better_display({"score":2.0,"edgeStrength":.1},{"score":2.4,"edgeStrength":.1})
+          print("Rendered-size edge-detail comparison self-tests passed")
+
+          def audit_display(entry):
+              key,row=entry
+              kind,ident=key.split(":")
+              old=row["layouts"]
+              pending={layout:c for layout,c in old.items() if c.get("displayAuditVersion")!=DISPLAY_AUDIT_VERSION}
+              if not pending:
+                  return key,row,[]
+              # One full TMDB gallery. Compare language-neutral candidates first
+              # but retain the mandatory scene-text scan for every replacement.
+              full=get(TMDB+f"/{kind}/{ident}/images",HEADERS)
+              if not isinstance(full,dict) or not isinstance(full.get("posters"),list):
+                  return key,row,[]
+              unique={}
+              for p in full["posters"]:
+                  w,h=p.get("width") or 0,p.get("height") or 0
+                  if valid_path(p.get("file_path"),"(jpg|jpeg|png|webp)") and p["file_path"] not in REJECTED_POSTERS and w>=600 and h>=900 and .60<=w/h<=.75:
+                      unique[p["file_path"]]=p
+              candidates=sorted(unique.values(),key=lambda p:(p.get("iso_639_1") is None,quality_score(p)),reverse=True)[:32]
+              measured=[]
+              for p in candidates:
+                  q=rendered_detail(p["file_path"])
+                  if q:
+                      measured.append((p,q))
+              measured.sort(key=lambda item:(item[1]["score"],quality_score(item[0])),reverse=True)
+              chosen=dict(old)
+              changes=[]
+              for layout,c in pending.items():
+                  baseline=rendered_detail(c["posterPath"])
+                  if baseline is None:
+                      continue
+                  chosen[layout]={**c,"displayAuditVersion":DISPLAY_AUDIT_VERSION,"displayDetail":baseline}
+                  for p,q in measured:
+                      pp=p["file_path"]
+                      if pp==c["posterPath"] or not better_display(baseline,q):
+                          continue
+                      detection=detect(pp)
+                      overlap=max_risk(detection,layout)
+                      if overlap is None or overlap>.04 or text_check(pp)!="clear":
+                          continue
+                      chosen[layout]={"baseline":c["posterPath"],"posterPath":pp,"before":c["after"],"after":round(overlap,3),"textCheck":"clear","textModel":"ppocrv3-en","faceCheck":"clear","selection":"alternate","faceCount":len(detection[1]),"faceAssessment":"no_faces_detected" if not detection[1] else "overlap_within_limit","width":p["width"],"height":p["height"],"displayAuditVersion":DISPLAY_AUDIT_VERSION,"displayDetail":q,"displayPreviousDetail":baseline}
+                      changes.append({"title":row["title"],"layout":layout,"from":c["posterPath"],"to":pp,"old":baseline,"new":q})
+                      break
+                  print("RENDERED COMPARISON",json.dumps({"title":row["title"],"layout":layout,"old":c["posterPath"],"oldDetail":baseline,"measured":len(measured),"bestCandidates":[{"path":p["file_path"],"detail":q} for p,q in measured[:3]],"selected":chosen[layout]["posterPath"]}),flush=True)
+              return key,{**row,"layouts":chosen},changes
+
+          # Start with the reported examples, then audit all titles by a stable
+          # queue. This only changes audit order, not candidate eligibility.
+          reported={"movie:1153576","tv:244447"}
+          pending=sorted([(key,row) for key,row in locked.items() if any(c.get("displayAuditVersion")!=DISPLAY_AUDIT_VERSION for c in row["layouts"].values())],key=lambda e:(e[0] not in reported,e[0]))
+          display_upgrades=[]
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              for key,row,changes in pool.map(audit_display,pending[:DISPLAY_AUDIT_BATCH]):
+                  locked[key]=row
+                  display_upgrades.extend(changes)
+          print("RENDERED SIZE UPGRADES",json.dumps(display_upgrades),flush=True)
           choices = dict(locked)
           unresolved = {}
           # Reassess formerly pinned titles even if absent from current charts.
@@ -527,7 +641,9 @@ jobs:
           # Never overwrite the manually curated artwork registry.
           if any(c.get("posterPath") in REJECTED_POSTERS or c.get("textCheck") != "clear" or c.get("textModel") != "ppocrv3-en" or c.get("faceCheck") != "clear" for r in choices.values() for c in r["layouts"].values()):
               raise RuntimeError("Refusing to publish an unchecked replacement")
-          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v5","generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
+          if any(layout not in choices.get(key,{}).get("layouts",{}) for key,row in locked.items() for layout in row["layouts"]):
+              raise RuntimeError("Refusing to remove a verified catalog selection")
+          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v5","displayAuditVersion":DISPLAY_AUDIT_VERSION,"displayUpgrades":display_upgrades,"generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
           with open("face_safe_posters.json","w",encoding="utf-8") as file:
               json.dump(manifest,file,ensure_ascii=False,indent=2)
               file.write("\n")
