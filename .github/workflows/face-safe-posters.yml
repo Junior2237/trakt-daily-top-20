@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install face detection dependencies
+      - name: Install face and scene-text detection dependencies
         run: python -m pip install requests opencv-python-headless==4.12.0.88 numpy==2.2.6
       - name: Analyze all seven lists and publish face-safe selections
         env:
@@ -47,7 +47,18 @@ jobs:
           model_file = os.path.join(tempfile.gettempdir(), "rex-yunet.onnx")
           with open(model_file, "wb") as model_output:
               model_output.write(model_bytes.content)
+          TEXT_MODEL_URL = "https://media.githubusercontent.com/media/opencv/opencv_zoo/b32d27c8f138ffd625efc52e2d82f8b7d54dabc7/models/text_detection_ppocr/text_detection_en_ppocrv3_2023may.onnx"
+          text_model = requests.get(TEXT_MODEL_URL, timeout=60)
+          text_model.raise_for_status()
+          if hashlib.sha256(text_model.content).hexdigest() != "03f550c6b406fda8bf54bd8327815f6c7e2edd98cea02348c93d879254366587":
+              raise RuntimeError("Unexpected scene-text model checksum")
+          text_model_file = os.path.join(tempfile.gettempdir(), "rex-ppocrv3.onnx")
+          with open(text_model_file, "wb") as model_output:
+              model_output.write(text_model.content)
           local = threading.local()
+          REJECTED_POSTERS = {"/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg"}
+          text_counts = {"clear":0,"text":0,"unknown":0}
+          count_lock = threading.Lock()
           def credential(name):
               value = os.environ.get(name, "").strip()
               if not value or any(c.isspace() or ord(c) < 32 or ord(c) >= 127 for c in value):
@@ -117,6 +128,82 @@ jobs:
               except (requests.RequestException, cv2.error, ValueError):
                   return None
 
+          def text_regions(image):
+              # Preserve the portrait geometry; pad rather than stretch.
+              # OpenCV Zoo PP-OCRv3 preprocessing, with explicit per-channel normalization.
+              if not hasattr(local, "text_detector"):
+                  detector = cv2.dnn_TextDetectionModel_DB(cv2.dnn.readNet(text_model_file))
+                  detector.setBinaryThreshold(.25)
+                  detector.setPolygonThreshold(.42)
+                  detector.setUnclipRatio(1.6)
+                  detector.setMaxCandidates(300)
+                  detector.setInputParams(1.0, (736,736), (0,0,0))
+                  local.text_detector = detector
+              h,w = image.shape[:2]
+              scale = min(736/w,736/h)
+              nw,nh = max(1,round(w*scale)),max(1,round(h*scale))
+              canvas = np.full((736,736,3),114,dtype=np.uint8)
+              canvas[:nh,:nw] = cv2.resize(image,(nw,nh),interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+              blob = (canvas.astype(np.float32)-np.array([123.675,116.28,103.53],dtype=np.float32))/(255*np.array([.229,.224,.225],dtype=np.float32))
+              polygons, confidences = local.text_detector.detect(blob)
+              result = []
+              for poly, confidence in zip(polygons,confidences):
+                  points = np.asarray(poly,dtype=np.float32).reshape(-1,2)
+                  x,y,bw,bh = cv2.boundingRect(points)
+                  if x >= nw or y >= nh or x+bw <= 0 or y+bh <= 0:
+                      continue
+                  # Reject even a small credible word or title fragment.
+                  if min(bw,bh) >= 5 and bw*bh >= 55:
+                      result.append((float(confidence),x,y,bw,bh))
+              return result
+
+          def text_check_image(image):
+              # Whole image plus overlapping bands, to catch smaller credits and
+              # lettering at either end of the poster. No text recognition needed.
+              if text_regions(image):
+                  return "text"
+              h,w = image.shape[:2]
+              for lo,hi in ((0,.60),(.40,1)):
+                  crop = image[int(h*lo):max(int(h*lo)+1,int(h*hi)),:w]
+                  if text_regions(crop):
+                      return "text"
+              return "clear"
+
+          @lru_cache(maxsize=4096)
+          def text_check(path):
+              if path in REJECTED_POSTERS:
+                  return "text"
+              try:
+                  response = requests.get("https://image.tmdb.org/t/p/w780"+path,timeout=20)
+                  response.raise_for_status()
+                  image = cv2.imdecode(np.frombuffer(response.content,dtype=np.uint8),cv2.IMREAD_COLOR)
+                  status = text_check_image(image) if image is not None else "unknown"
+              except (requests.RequestException,cv2.error,ValueError,TypeError,AttributeError):
+                  status = "unknown"
+              with count_lock:
+                  text_counts[status]+=1
+              return status
+
+          # Actual model inference checks; abort publication if initialization or
+          # basic text detection is broken. No fake clean results on model failure.
+          synthetic = np.full((720,480,3),35,dtype=np.uint8)
+          cv2.putText(synthetic,"MEET THE",(30,560),cv2.FONT_HERSHEY_SIMPLEX,1.65,(255,255,255),4,cv2.LINE_AA)
+          cv2.putText(synthetic,"PARENTS",(30,630),cv2.FONT_HERSHEY_SIMPLEX,1.65,(255,255,255),4,cv2.LINE_AA)
+          if text_check_image(synthetic) != "text":
+              raise RuntimeError("Scene-text detector failed positive self-test")
+          if text_check_image(np.full((720,480,3),35,dtype=np.uint8)) != "clear":
+              raise RuntimeError("Scene-text detector failed negative self-test")
+          # Real rejected example: report the raw model result separately from
+          # the permanent denylist; never accept the known-bad image regardless.
+          try:
+              sample = requests.get("https://image.tmdb.org/t/p/w780/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg",timeout=20)
+              sample.raise_for_status()
+              image = cv2.imdecode(np.frombuffer(sample.content,dtype=np.uint8),cv2.IMREAD_COLOR)
+              print("Known rejected Meet the Parents image, detector:",text_check_image(image) if image is not None else "unknown")
+          except (requests.RequestException,cv2.error,ValueError,TypeError,AttributeError):
+              print("Known rejected Meet the Parents image unavailable; denylist still active")
+          print("Scene-text detector positive and negative self-tests passed")
+
           def intersection(a, b):
               return max(0, min(a[2], b[2])-max(a[0], b[0])) * max(0, min(a[3], b[3])-max(a[1], b[1]))
 
@@ -182,20 +269,24 @@ jobs:
               # original with an even lower-res image.
               minimum = min(1000,baseline["width"])
               candidates = sorted(records,key=lambda p:(poster_tier(p),p["width"]*p["height"],p.get("vote_average") or 0),reverse=True)
-              # Reject replacements reported to contain printed title text.
-              rejected_posters = {"/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg"}
-              candidates = [p for p in candidates if p["file_path"] != path and p["file_path"] not in rejected_posters and p["width"] >= minimum and p["height"] >= minimum*1.5][:10]
+              candidates = [p for p in candidates if p["file_path"] != path and p["file_path"] not in REJECTED_POSTERS and p["width"] >= minimum and p["height"] >= minimum*1.5][:10]
               chosen = {}
               for p in candidates:
                   if len(chosen)==len(active):
                       break
                   detection = detect(p["file_path"])
+                  eligible = {}
                   for layout in active:
                       if layout in chosen:
                           continue
                       value = max_risk(detection,layout)
                       if value is not None and value <= .04 and risks[layout]-value >= .10:
-                          chosen[layout] = {"baseline":path,"posterPath":p["file_path"],"before":round(risks[layout],3),"after":round(value,3)}
+                          eligible[layout] = value
+                  # Only evaluate scene text after the cheaper face filter.
+                  if not eligible or text_check(p["file_path"]) != "clear":
+                      continue
+                  for layout,value in eligible.items():
+                      chosen[layout] = {"baseline":path,"posterPath":p["file_path"],"before":round(risks[layout],3),"after":round(value,3),"textCheck":"clear","textModel":"ppocrv3-en"}
               return chosen
 
           @lru_cache(maxsize=512)
@@ -263,7 +354,7 @@ jobs:
 
           choices = {}
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out, ThreadPoolExecutor(max_workers=4) as pool:
-              out.write("# Rex automatic face-safe posters\n\nFace boxes are compared with conservative logo zones after center-cropping. Only confirmed improvements are selected. No identity recognition is performed.\n")
+              out.write("# Rex automatic face-safe posters\n\nFace boxes are compared with conservative logo zones after center-cropping. Only face improvements that also pass mandatory printed-text screening are selected. No identity recognition is performed.\n")
               for name, source, limit, mixed in lists:
                   out.write(f"\n## {name}\n\n| Title / TMDB ID | Logos | Textless posters |\n|---|---|---|\n")
                   seen, count, tv_count = set(), 0, 0
@@ -301,11 +392,16 @@ jobs:
                   print(f"{name}: {count}/{limit}")
           # Publish only a small JSON manifest with public TMDB paths and scores.
           # Never overwrite the manually curated artwork registry.
-          manifest = {"schemaVersion":1,"algorithm":"yunet-v1","generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices}
+          if any(c.get("textCheck") != "clear" or c.get("textModel") != "ppocrv3-en" for r in choices.values() for c in r["layouts"].values()):
+              raise RuntimeError("Refusing to publish an unchecked replacement")
+          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v2","generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts}
           with open("face_safe_posters.json","w",encoding="utf-8") as file:
               json.dump(manifest,file,ensure_ascii=False,indent=2)
               file.write("\n")
-          print(f"Face-safe improvements for {len(choices)} unique titles")
+          print(f"Face-safe and text-screened improvements for {len(choices)} unique titles")
+          print("Scene-text screening counts:",json.dumps(text_counts))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as out:
+              out.write(f"\n## Mandatory scene-text screening\n\nClear: {text_counts['clear']} · Rejected for text: {text_counts['text']} · Unavailable/unknown: {text_counts['unknown']}\n")
           token = os.environ.get("PUBLISH_TOKEN","").strip()
           if not token:
               raise RuntimeError("Set REX_ARTWORK_PUBLISH_TOKEN with Contents write access to rex-poster-test")
