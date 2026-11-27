@@ -279,9 +279,12 @@ jobs:
               return max(0, min(a[2], b[2])-max(a[0], b[0])) * max(0, min(a[3], b[3])-max(a[1], b[1]))
 
           def risk(detection, ratio, zone):
-              if detection is None or not detection[1]:
+              if detection is None:
                   return None
               source_ratio, faces = detection
+              # A successful scan with zero faces has zero detected overlap.
+              if not faces:
+                  return 0.0
               cw, ch = min(1, ratio/source_ratio), min(1, source_ratio/ratio)
               left, top = (1-cw)/2, (1-ch)/2
               worst = 0.0
@@ -305,7 +308,8 @@ jobs:
           # Synthetic geometry checks, without any external image dependency.
           assert risk((2/3,[(.2,.2,.4,.4)]),2/3,(.04,.68,.96,.96)) == 0
           assert risk((2/3,[(.2,.75,.4,.9)]),2/3,(.04,.68,.96,.96)) > .99
-          assert risk((2/3,[]),2/3,(.04,.68,.96,.96)) is None
+          assert risk((2/3,[]),2/3,(.04,.68,.96,.96)) == 0
+          assert risk(None,2/3,(.04,.68,.96,.96)) is None
 
           def poster_tier(p):
               w,h = p["width"],p["height"]
@@ -316,66 +320,84 @@ jobs:
                       return tier
               return 0
 
-          def choose_baseline(records):
-              premium = [p for p in records if poster_tier(p)]
-              if premium:
-                  return max(premium,key=lambda p:(poster_tier(p),p["width"]*p["height"],p.get("vote_average") or 0,p.get("vote_count") or 0))
-              return max(records,key=lambda p:(p.get("vote_average") or 0,p["width"]*p["height"]),default=None)
+          def quality_score(p):
+              # Independent of face count, overlap (once eligible), and language.
+              # Prefer original high-resolution art; use TMDB votes to distinguish
+              # similarly sized images. Filename gives deterministic final ties.
+              w,h=p["width"],p["height"]
+              votes=max(0,p.get("vote_count") or 0)
+              rating=p.get("vote_average") or 0
+              adjusted=(votes*rating+5*5.0)/(votes+5)
+              return (poster_tier(p),w*h,adjusted,votes,p["file_path"])
 
-          def face_choices(records,rule,existing):
-              records=[p for p in records if p["file_path"] not in REJECTED_POSTERS]
-              baseline=choose_baseline(records)
+          def face_choices(records,rule,existing,detect_fn=detect,text_fn=text_check):
               if len(existing)==len(ZONES):
                   return dict(existing), "locked"
-              if not baseline:
-                  return dict(existing), "partial" if existing else "no eligible portrait"
-              path=baseline["file_path"]
-              minimum=min(1000,baseline["width"])
               unique={}
-              for p in sorted(records,key=lambda p:(poster_tier(p),p["width"]*p["height"],p.get("vote_average") or 0),reverse=True):
-                  if p["width"]>=minimum and p["height"]>=minimum*1.5 and p["file_path"] not in REJECTED_POSTERS:
-                      unique.setdefault(p["file_path"],p)
-              # Examine eligible alternatives until both layouts pass. Never allow a rejected path.
-              candidates=[baseline]+[p for key,p in unique.items() if key!=path]
-              original=detect(path)
+              for p in records:
+                  if p["file_path"] not in REJECTED_POSTERS:
+                      previous=unique.get(p["file_path"])
+                      if previous is None or quality_score(p)>quality_score(previous):
+                          unique[p["file_path"]]=p
+              candidates=sorted(unique.values(),key=quality_score,reverse=True)
+              chosen=dict(existing)
+              if not candidates:
+                  return chosen, "partial" if chosen else "no eligible portrait"
+              baseline=candidates[0]["file_path"]
+              original=detect_fn(baseline)
               baseline_risks={layout:max_risk(original,layout) for layout in ZONES}
-              best={}
-              unknown=[]
-              screened=0
+              # Quality order is fixed before detection. The first passing
+              # candidate for each layout is its highest-ranked eligible image.
+              # Faces and no faces are equally eligible; overlap is a gate only.
               for p in candidates:
                   pp=p["file_path"]
-                  detection=original if pp==path else detect(pp)
+                  detection=original if pp==baseline else detect_fn(pp)
                   if detection is None:
                       continue
                   risks={layout:max_risk(detection,layout) for layout in ZONES}
-                  safe=[layout for layout in ZONES if layout not in existing and risks[layout] is not None and risks[layout]<=.04]
-                  if not safe and detection[1]:
-                      continue
-                  if text_check(pp)!="clear":
-                      continue
-                  screened+=1
-                  if not detection[1]:
-                      # No face found is not proof of safe composition. Keep
-                      # this only as a cautious fallback for non-character art.
-                      unknown.append(p)
+                  safe=[layout for layout in ZONES if layout not in chosen and risks[layout] is not None and risks[layout]<=.04]
+                  if not safe or text_fn(pp)!="clear":
                       continue
                   for layout in safe:
-                      score=(poster_tier(p),min(p["width"],2000)*min(p["height"],3000),-risks[layout],p.get("vote_average") or 0)
-                      if layout not in best or score>best[layout][0]:
-                          best[layout]=(score,p,risks[layout])
-                  # Candidates are resolution ordered; stop once a safe,
-                  # screened portrait exists for both layouts.
-                  if len(best)+len(existing)==len(ZONES):
+                      before=baseline_risks[layout]
+                      chosen[layout]={"baseline":baseline,"posterPath":pp,"before":None if before is None else round(before,3),"after":round(risks[layout],3),"textCheck":"clear","textModel":"ppocrv3-en","faceCheck":"clear","faceCount":len(detection[1]),"faceAssessment":"no_faces_detected" if not detection[1] else "overlap_within_limit","width":p["width"],"height":p["height"],"selection":"confirmed" if pp==baseline else "alternate"}
+                  if len(chosen)==len(ZONES):
                       break
-              chosen=dict(existing)
-              for layout,(_,p,r) in best.items():
-                  before=baseline_risks[layout]
-                  chosen[layout]={"baseline":path,"posterPath":p["file_path"],"before":None if before is None else round(before,3),"after":round(r,3),"textCheck":"clear","textModel":"ppocrv3-en","faceCheck":"clear","selection":"confirmed" if p["file_path"]==path else "alternate"}
-              # Do not publish a false face-safe assertion for a no-face image.
-              # An unresolved title keeps its existing artwork, is reported,
-              # and will be reevaluated on later scheduled runs.
               status="verified" if len(chosen)==len(ZONES) else "partial" if chosen else "unresolved"
               return chosen,status
+
+          # Deterministic selection regression tests: neither face count nor
+          # smaller eligible overlap may outrank a higher-quality poster.
+          def selection_self_test():
+              def p(path,w,h):
+                  return {"file_path":path,"width":w,"height":h,"vote_average":7,"vote_count":20}
+              hi=p("/test-hi.jpg",2000,3000)
+              lo=p("/test-lo.jpg",1600,2400)
+              face=(2/3,[(.25,.25,.35,.35)])
+              faceless=(2/3,[])
+              covered=(2/3,[(.25,.78,.35,.9)])
+              def check(hi_result,lo_result,hi_text="clear",expected="/test-hi.jpg"):
+                  detections={hi["file_path"]:hi_result,lo["file_path"]:lo_result}
+                  chosen,status=face_choices([lo,hi],{}, {},detections.get,lambda path:hi_text if path==hi["file_path"] else "clear")
+                  assert status=="verified" and all(c["posterPath"]==expected for c in chosen.values())
+                  return chosen
+              check(face,faceless)
+              result=check(faceless,face)
+              assert all(c["faceCount"]==0 and c["after"]==0 for c in result.values())
+              check(covered,faceless,expected="/test-lo.jpg")
+              check(faceless,face,hi_text="text",expected="/test-lo.jpg")
+              check(None,face,expected="/test-lo.jpg")
+              check(face,faceless,hi_text="unknown",expected="/test-lo.jpg")
+              chosen,status=face_choices([hi],{}, {},lambda _:faceless,lambda _:"text")
+              assert not chosen and status=="unresolved"
+              chosen,status=face_choices([hi],{}, {},lambda _:None,lambda _:"clear")
+              assert not chosen and status=="unresolved"
+              existing={"top20":{"posterPath":"/previous-lock.jpg"}}
+              chosen,status=face_choices([hi],{},existing,lambda _:faceless,lambda _:"clear")
+              assert chosen["top20"]==existing["top20"] and chosen["trending"]["posterPath"]==hi["file_path"]
+              print("Face-neutral selection tests passed: quality priority, text rejection, face overlap, detector failure, lock preservation")
+
+          selection_self_test()
 
           @lru_cache(maxsize=512)
           def artwork(kind, tmdb_id):
@@ -403,26 +425,20 @@ jobs:
                   return None
               if not logo_paths:
                   return None
-              clean = []
-              for p in posters:
-                  w, h = p.get("width") or 0, p.get("height") or 0
-                  if p.get("iso_639_1") is None and valid_path(p.get("file_path"), "(jpg|jpeg|png|webp)") and w >= 600 and h >= 900 and .60 <= w/h <= .75:
-                      clean.append(p)
-              clean.sort(key=lambda p: (min(p["width"], 2000)*min(p["height"], 3000), p.get("vote_average") or 0), reverse=True)
-              poster_paths = list(dict.fromkeys(p["file_path"] for p in clean))
               existing=locked.get(f"{kind}:{tmdb_id}",{}).get("layouts",{})
-              selected,status=face_choices(clean,rule,existing)
-              # A language code is not proof of printed text. If no neutral
-              # portrait works, inspect every language's eligible portrait.
-              if status not in ("locked","verified"):
+              # Existing complete locks need no gallery rescreening. For a new
+              # selection use the full gallery, regardless of language tags.
+              if len(existing)!=len(ZONES):
                   full=get(TMDB+f"/{kind}/{tmdb_id}/images",HEADERS) or {}
-                  extra=[]
-                  for p in full.get("posters") or []:
-                      w,h=p.get("width") or 0,p.get("height") or 0
-                      if valid_path(p.get("file_path"),"(jpg|jpeg|png|webp)") and w>=600 and h>=900 and .60<=w/h<=.75:
-                          extra.append(p)
-                  if extra:
-                      selected,status=face_choices(extra,rule,selected)
+                  posters=posters+(full.get("posters") or [])
+              clean=[]
+              for p in posters:
+                  w,h=p.get("width") or 0,p.get("height") or 0
+                  if valid_path(p.get("file_path"),"(jpg|jpeg|png|webp)") and w>=600 and h>=900 and .60<=w/h<=.75:
+                      clean.append(p)
+              clean.sort(key=quality_score,reverse=True)
+              poster_paths=list(dict.fromkeys(p["file_path"] for p in clean))
+              selected,status=face_choices(clean,rule,existing)
               # Diagnostic only: an unverified standard poster is never eligible.
               native=data.get("poster_path")
               fallback=native if valid_path(native,"(jpg|jpeg|png|webp)") else None
@@ -471,7 +487,7 @@ jobs:
                   unresolved[key]={"title":title,"status":art["status"] if art else "no eligible title logo","mode":"excluded"}
               print(f"Former manual poster {title}: {art['status'] if art else 'no eligible title logo'}")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out, ThreadPoolExecutor(max_workers=4) as pool:
-              out.write("# Rex automatic face-safe posters\n\nFace boxes are compared with conservative logo zones after center-cropping. Previously verified posters are locked across runs. New candidates must pass face and text checks. Unresolved titles are excluded; source candidates are scanned until enough verified portraits have been found or the source is exhausted.\n")
+              out.write("# Rex automatic face-safe posters\n\nFace boxes are compared with conservative logo zones after center-cropping. Previously verified posters are locked across runs. New candidates are ranked by source quality without any face preference; a successful face scan with no faces passes the overlap gate. Printed text and failed analysis remain disqualifying. Unresolved titles are excluded; source candidates are scanned until enough verified portraits have been found or the source is exhausted.\n")
               for name, source, limit, mixed in lists:
                   out.write(f"\n## {name}\n\n| Title / TMDB ID | Logos | Textless posters |\n|---|---|---|\n")
                   seen, count, tv_count = set(), 0, 0
