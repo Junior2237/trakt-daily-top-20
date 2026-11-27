@@ -26,7 +26,7 @@ jobs:
         env:
           TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
           TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
-          PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN || secrets.GH_SECRETS_TOKEN }}
+          PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN }}
         run: |
           python3 <<'PY'
           import os, re, requests, time, json, base64, hashlib, threading, tempfile
@@ -302,6 +302,7 @@ jobs:
           manifest = {"schemaVersion":1,"algorithm":"yunet-v1","generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices}
           with open("face_safe_posters.json","w",encoding="utf-8") as file:
               json.dump(manifest,file,ensure_ascii=False,indent=2)
+              file.write("\n")
           print(f"Face-safe improvements for {len(choices)} unique titles")
           token = os.environ.get("PUBLISH_TOKEN","").strip()
           if not token:
@@ -317,3 +318,11 @@ jobs:
               raise RuntimeError(f"Manifest publish failed (HTTP {result.status_code}); check REX_ARTWORK_PUBLISH_TOKEN Contents write permission")
           print("Published automatic poster selections successfully")
           PY
+      - name: Preserve face-safe results even if publishing fails
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: face-safe-posters
+          path: face_safe_posters.json
+          if-no-files-found: ignore
+          retention-days: 7
