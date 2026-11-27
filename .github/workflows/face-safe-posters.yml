@@ -320,18 +320,92 @@ jobs:
                       return tier
               return 0
 
+          QUALITY_VERSION = 1
+          QUALITY_AUDIT_LIMIT = 12
+          QUALITY_SAMPLE = 5
+          QUALITY_AUDIT_CANDIDATES = 18
+          QUALITY_UPGRADE_MARGIN = 7.0
+
           def quality_score(p):
-              # Independent of face count, overlap (once eligible), and language.
-              # Prefer original high-resolution art; use TMDB votes to distinguish
-              # similarly sized images. Filename gives deterministic final ties.
+              # Preliminary order only. Final selection uses measured pixels.
               w,h=p["width"],p["height"]
               votes=max(0,p.get("vote_count") or 0)
               rating=p.get("vote_average") or 0
               adjusted=(votes*rating+5*5.0)/(votes+5)
               return (poster_tier(p),w*h,adjusted,votes,p["file_path"])
 
-          def face_choices(records,rule,existing,detect_fn=detect,text_fn=text_check):
-              if len(existing)==len(ZONES):
+          def pixel_metrics(image):
+              # Measure edge definition at a common scale, not raw Laplacian
+              # variance (which unfairly rewards noise and busy compositions).
+              h,w=image.shape[:2]
+              if w<600 or h<900:
+                  return None
+              scale=min(1.0,720/w,1080/h)
+              gray=cv2.resize(image,(max(1,round(w*scale)),max(1,round(h*scale))),interpolation=cv2.INTER_AREA)
+              gray=cv2.GaussianBlur(gray,(3,3),.45).astype(np.float32)/255.0
+              gx=cv2.Sobel(gray,cv2.CV_32F,1,0,ksize=3)/8
+              gy=cv2.Sobel(gray,cv2.CV_32F,0,1,ksize=3)/8
+              gradient=np.sqrt(gx*gx+gy*gy)
+              lap=np.abs(cv2.Laplacian(gray,cv2.CV_32F,ksize=1))
+              edges=gradient>=max(.025,float(np.percentile(gradient,85)))
+              # Intentionally sparse artwork is not treated as blurry merely
+              # because it has few edges. Use a neutral score when evidence is weak.
+              edge_count=int(np.count_nonzero(edges))
+              reliable=edge_count>=max(100,int(gradient.size*.001))
+              if reliable:
+                  ratios=lap[edges]/np.maximum(gradient[edges],.025)
+                  definition=float(np.median(ratios))
+                  sharpness=float(np.clip((definition-.18)/1.05,0,1))
+              else:
+                  definition=None
+                  sharpness=.50
+              return {"width":int(w),"height":int(h),"sharpness":round(sharpness,4),"edgeDefinition":None if definition is None else round(definition,4),"edgeEvidence":bool(reliable)}
+
+          @lru_cache(maxsize=2048)
+          def measure_pixels(path):
+              try:
+                  # Original encoded artwork, rather than the resized proxy.
+                  # Bound download and decoded size to protect the workflow.
+                  with requests.get(CDN+path,timeout=(8,25),stream=True) as response:
+                      response.raise_for_status()
+                      payload=bytearray()
+                      for chunk in response.iter_content(65536):
+                          payload.extend(chunk)
+                          if len(payload)>20*1024*1024:
+                              return None
+                  image=cv2.imdecode(np.frombuffer(payload,dtype=np.uint8),cv2.IMREAD_GRAYSCALE)
+                  if image is None or image.size>40_000_000:
+                      return None
+                  return pixel_metrics(image)
+              except (requests.RequestException,cv2.error,ValueError,TypeError):
+                  return None
+
+          def assessed_quality(p,metrics):
+              if not metrics:
+                  return None
+              w,h=metrics["width"],metrics["height"]
+              if w<600 or h<900:
+                  return None
+              # Decoded dimensions, with diminishing returns above 2000x3000.
+              resolution=min(1.0,(min(w/2000,h/3000))**.8)
+              votes=max(0,p.get("vote_count") or 0)
+              rating=max(0,min(10,p.get("vote_average") or 0))
+              adjusted=(votes*rating+5*5.0)/(votes+5)/10
+              # Strong edge evidence can reveal blur in a nominally 4K image.
+              # These are technical proxies, not an aesthetic model.
+              return round(40*resolution+45*metrics["sharpness"]+15*adjusted,3)
+
+          def quality_record(p,metrics):
+              score=assessed_quality(p,metrics)
+              if score is None:
+                  return None
+              return {"qualityVersion":QUALITY_VERSION,"qualityScore":score,"width":metrics["width"],"height":metrics["height"],"sharpness":metrics["sharpness"],"edgeEvidence":metrics["edgeEvidence"],"edgeDefinition":metrics["edgeDefinition"],"voteAverage":p.get("vote_average") or 0,"voteCount":p.get("vote_count") or 0}
+
+          def improves(old,new):
+              return bool(old and new and new["qualityScore"]>=old["qualityScore"]+QUALITY_UPGRADE_MARGIN)
+
+          def face_choices(records,rule,existing,detect_fn=detect,text_fn=text_check,measure_fn=measure_pixels,audit=False):
+              if len(existing)==len(ZONES) and not audit:
                   return dict(existing), "locked"
               unique={}
               for p in records:
@@ -341,33 +415,65 @@ jobs:
                           unique[p["file_path"]]=p
               candidates=sorted(unique.values(),key=quality_score,reverse=True)
               chosen=dict(existing)
-              if not candidates:
-                  return chosen, "partial" if chosen else "no eligible portrait"
+              audit_layouts={layout for layout,c in existing.items() if audit and c.get("qualityAuditVersion")!=QUALITY_VERSION}
+              missing=set(ZONES)-set(existing)
+              targets=missing|audit_layouts
+              if not candidates or not targets:
+                  return chosen, "verified" if len(chosen)==len(ZONES) else "partial" if chosen else "no eligible portrait"
               baseline=candidates[0]["file_path"]
-              original=detect_fn(baseline)
-              baseline_risks={layout:max_risk(original,layout) for layout in ZONES}
-              # Quality order is fixed before detection. The first passing
-              # candidate for each layout is its highest-ranked eligible image.
-              # Faces and no faces are equally eligible; overlap is a gate only.
-              for p in candidates:
+              baseline_detection=detect_fn(baseline)
+              baseline_risks={layout:max_risk(baseline_detection,layout) for layout in ZONES}
+              old_quality={}
+              for layout in audit_layouts:
+                  c=existing[layout]
+                  path=c["posterPath"]
+                  p=unique.get(path,{"file_path":path,"vote_average":c.get("voteAverage",0),"vote_count":c.get("voteCount",0)})
+                  old_quality[layout]=quality_record(p,measure_fn(path))
+              best={}
+              counts={layout:0 for layout in targets}
+              for index,p in enumerate(candidates):
+                  # For an existing verified title, a bounded audit compares
+                  # alternatives without risking its current lock or the run budget.
+                  active=[layout for layout in targets if counts[layout]<QUALITY_SAMPLE and (layout in missing or index<QUALITY_AUDIT_CANDIDATES)]
+                  if not active:
+                      break
                   pp=p["file_path"]
-                  detection=original if pp==baseline else detect_fn(pp)
+                  detection=baseline_detection if pp==baseline else detect_fn(pp)
                   if detection is None:
                       continue
                   risks={layout:max_risk(detection,layout) for layout in ZONES}
-                  safe=[layout for layout in ZONES if layout not in chosen and risks[layout] is not None and risks[layout]<=.04]
+                  safe=[layout for layout in active if risks[layout] is not None and risks[layout]<=.04]
                   if not safe or text_fn(pp)!="clear":
                       continue
+                  q=quality_record(p,measure_fn(pp))
+                  if not q:
+                      continue
                   for layout in safe:
+                      if layout in audit_layouts and pp==existing[layout]["posterPath"]:
+                          continue
+                      counts[layout]+=1
                       before=baseline_risks[layout]
-                      chosen[layout]={"baseline":baseline,"posterPath":pp,"before":None if before is None else round(before,3),"after":round(risks[layout],3),"textCheck":"clear","textModel":"ppocrv3-en","faceCheck":"clear","faceCount":len(detection[1]),"faceAssessment":"no_faces_detected" if not detection[1] else "overlap_within_limit","width":p["width"],"height":p["height"],"selection":"confirmed" if pp==baseline else "alternate"}
-                  if len(chosen)==len(ZONES):
-                      break
+                      record={"baseline":baseline,"posterPath":pp,"before":None if before is None else round(before,3),"after":round(risks[layout],3),"textCheck":"clear","textModel":"ppocrv3-en","faceCheck":"clear","faceCount":len(detection[1]),"faceAssessment":"no_faces_detected" if not detection[1] else "overlap_within_limit","selection":"confirmed" if pp==baseline else "alternate",**q,"qualityAuditVersion":QUALITY_VERSION}
+                      # Neither face count nor eligible overlap participates in ranking.
+                      rank=(q["qualityScore"],q["width"]*q["height"],pp)
+                      if layout not in best or rank>best[layout][0]:
+                          best[layout]=(rank,record)
+              for layout in missing:
+                  if layout in best:
+                      chosen[layout]=best[layout][1]
+              for layout in audit_layouts:
+                  old=existing[layout]
+                  old_q=old_quality.get(layout)
+                  alternative=best.get(layout)
+                  if alternative and improves(old_q,alternative[1]):
+                      chosen[layout]={**alternative[1],"qualityPreviousPath":old["posterPath"],"qualityPreviousScore":old_q["qualityScore"]}
+                  elif old_q:
+                      chosen[layout]={**old,**old_q,"qualityAuditVersion":QUALITY_VERSION}
+                  # Failed original-image analysis is not evidence for replacing
+                  # a verified lock. Leave it untouched for a future audit.
               status="verified" if len(chosen)==len(ZONES) else "partial" if chosen else "unresolved"
               return chosen,status
 
-          # Deterministic selection regression tests: neither face count nor
-          # smaller eligible overlap may outrank a higher-quality poster.
           def selection_self_test():
               def p(path,w,h):
                   return {"file_path":path,"width":w,"height":h,"vote_average":7,"vote_count":20}
@@ -376,10 +482,13 @@ jobs:
               face=(2/3,[(.25,.25,.35,.35)])
               faceless=(2/3,[])
               covered=(2/3,[(.25,.78,.35,.9)])
-              def check(hi_result,lo_result,hi_text="clear",expected="/test-hi.jpg"):
+              def metrics(p,sharp):
+                  return {"width":p["width"],"height":p["height"],"sharpness":sharp,"edgeDefinition":.9,"edgeEvidence":True}
+              def check(hi_result,lo_result,hi_text="clear",expected="/test-hi.jpg",hi_sharp=.8,lo_sharp=.8):
                   detections={hi["file_path"]:hi_result,lo["file_path"]:lo_result}
-                  chosen,status=face_choices([lo,hi],{}, {},detections.get,lambda path:hi_text if path==hi["file_path"] else "clear")
-                  assert status=="verified" and all(c["posterPath"]==expected for c in chosen.values())
+                  measured={hi["file_path"]:metrics(hi,hi_sharp),lo["file_path"]:metrics(lo,lo_sharp)}
+                  chosen,status=face_choices([lo,hi],{}, {},detections.get,lambda path:hi_text if path==hi["file_path"] else "clear",measured.get)
+                  assert status=="verified" and all(c["posterPath"]==expected for c in chosen.values()),chosen
                   return chosen
               check(face,faceless)
               result=check(faceless,face)
@@ -388,16 +497,36 @@ jobs:
               check(faceless,face,hi_text="text",expected="/test-lo.jpg")
               check(None,face,expected="/test-lo.jpg")
               check(face,faceless,hi_text="unknown",expected="/test-lo.jpg")
-              chosen,status=face_choices([hi],{}, {},lambda _:faceless,lambda _:"text")
+              check(face,faceless,expected="/test-lo.jpg",hi_sharp=.05,lo_sharp=.95)
+              chosen,status=face_choices([hi],{}, {},lambda _:faceless,lambda _:"clear",lambda _:None)
               assert not chosen and status=="unresolved"
-              chosen,status=face_choices([hi],{}, {},lambda _:None,lambda _:"clear")
-              assert not chosen and status=="unresolved"
-              existing={"top20":{"posterPath":"/previous-lock.jpg"}}
-              chosen,status=face_choices([hi],{},existing,lambda _:faceless,lambda _:"clear")
-              assert chosen["top20"]==existing["top20"] and chosen["trending"]["posterPath"]==hi["file_path"]
-              print("Face-neutral selection tests passed: quality priority, text rejection, face overlap, detector failure, lock preservation")
+              existing={"top20":{"posterPath":lo["file_path"]},"trending":{"posterPath":lo["file_path"]}}
+              measured={hi["file_path"]:metrics(hi,.95),lo["file_path"]:metrics(lo,.15)}
+              chosen,status=face_choices([hi,lo],{},existing,lambda _:faceless,lambda _:"clear",measured.get,audit=True)
+              assert all(c["posterPath"]==hi["file_path"] for c in chosen.values())
+              chosen,status=face_choices([hi,lo],{},existing,lambda _:faceless,lambda _:"text",measured.get,audit=True)
+              assert all(c["posterPath"]==lo["file_path"] for c in chosen.values())
+              # Synthetic edges: sharp image should score higher than its blurred copy.
+              image=np.full((1200,800),30,dtype=np.uint8)
+              for x in range(40,760,40):
+                  cv2.line(image,(x,20),(x,1180),220,3)
+              blurred=cv2.GaussianBlur(image,(21,21),5)
+              q1,q2=pixel_metrics(image),pixel_metrics(blurred)
+              assert q1["sharpness"]>q2["sharpness"],(q1,q2)
+              print("Quality selection tests passed: face neutrality, blur comparison, text rejection, detector failure, controlled upgrades and lock preservation")
 
           selection_self_test()
+
+          # A bounded one-time migration, not recurring poster replacement.
+          # Smaller known images are audited first, then older unmeasured locks.
+          def audit_priority(entry):
+              key,row=entry
+              pending=[c for c in row.get("layouts",{}).values() if c.get("qualityAuditVersion")!=QUALITY_VERSION]
+              known=[c.get("width") or 0 for c in pending if c.get("width")]
+              return (min(known) if known else 1250,key)
+
+          pending_audits=sorted([(key,row) for key,row in locked.items() if any(c.get("qualityAuditVersion")!=QUALITY_VERSION for c in row.get("layouts",{}).values())],key=audit_priority)
+          audit_keys={key for key,row in pending_audits[:QUALITY_AUDIT_LIMIT]}
 
           @lru_cache(maxsize=512)
           def artwork(kind, tmdb_id):
@@ -428,7 +557,8 @@ jobs:
               existing=locked.get(f"{kind}:{tmdb_id}",{}).get("layouts",{})
               # Existing complete locks need no gallery rescreening. For a new
               # selection use the full gallery, regardless of language tags.
-              if len(existing)!=len(ZONES):
+              audit=f"{kind}:{tmdb_id}" in audit_keys
+              if len(existing)!=len(ZONES) or audit:
                   full=get(TMDB+f"/{kind}/{tmdb_id}/images",HEADERS) or {}
                   posters=posters+(full.get("posters") or [])
               clean=[]
@@ -438,7 +568,7 @@ jobs:
                       clean.append(p)
               clean.sort(key=quality_score,reverse=True)
               poster_paths=list(dict.fromkeys(p["file_path"] for p in clean))
-              selected,status=face_choices(clean,rule,existing)
+              selected,status=face_choices(clean,rule,existing,audit=audit)
               # Diagnostic only: an unverified standard poster is never eligible.
               native=data.get("poster_path")
               fallback=native if valid_path(native,"(jpg|jpeg|png|webp)") else None
@@ -476,6 +606,21 @@ jobs:
 
           choices = dict(locked)
           unresolved = {}
+          # Reassess existing locks in limited batches, even outside current charts.
+          with ThreadPoolExecutor(max_workers=4) as audit_pool:
+              def audit_one(entry):
+                  key,row=entry
+                  kind,ident=key.split(":")
+                  try:
+                      art=artwork(kind,int(ident))
+                      return key,row,art
+                  except (requests.RequestException,RuntimeError,ValueError,cv2.error) as error:
+                      print(f"Quality audit deferred for {row.get('title',key)}: {type(error).__name__}")
+                      return key,row,None
+              for key,row,art in audit_pool.map(audit_one,pending_audits[:QUALITY_AUDIT_LIMIT]):
+                  if art and art["faces"]:
+                      choices[key]={"title":row["title"],"layouts":art["faces"]}
+          print(f"Quality audit batch: {len(audit_keys)} titles; queued before batch: {len(pending_audits)}")
           # Reassess formerly pinned titles even if absent from current charts.
           former_pins = [("movie",13963,"The Last Waltz"),("movie",1597,"Meet the Parents"),("movie",9089,"Home for the Holidays"),("tv",225171,"Pluribus"),("tv",244447,"The Hunting Wives")]
           for kind,ident,title in former_pins:
@@ -527,7 +672,9 @@ jobs:
           # Never overwrite the manually curated artwork registry.
           if any(c.get("posterPath") in REJECTED_POSTERS or c.get("textCheck") != "clear" or c.get("textModel") != "ppocrv3-en" or c.get("faceCheck") != "clear" for r in choices.values() for c in r["layouts"].values()):
               raise RuntimeError("Refusing to publish an unchecked replacement")
-          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v5","generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
+          quality_upgrades=[{"title":row["title"],"layout":layout,"from":c["qualityPreviousPath"],"to":c["posterPath"],"oldScore":c["qualityPreviousScore"],"newScore":c["qualityScore"]} for key,row in choices.items() for layout,c in row["layouts"].items() if c.get("qualityPreviousPath") and c["posterPath"]!=locked.get(key,{}).get("layouts",{}).get(layout,{}).get("posterPath")]
+          print("Quality upgrades in this run:",json.dumps(quality_upgrades))
+          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v5","qualityVersion":QUALITY_VERSION,"qualityUpgrades":quality_upgrades,"generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
           with open("face_safe_posters.json","w",encoding="utf-8") as file:
               json.dump(manifest,file,ensure_ascii=False,indent=2)
               file.write("\n")
