@@ -182,7 +182,9 @@ jobs:
               # original with an even lower-res image.
               minimum = min(1000,baseline["width"])
               candidates = sorted(records,key=lambda p:(poster_tier(p),p["width"]*p["height"],p.get("vote_average") or 0),reverse=True)
-              candidates = [p for p in candidates if p["file_path"] != path and p["width"] >= minimum and p["height"] >= minimum*1.5][:10]
+              # Reject replacements reported to contain printed title text.
+              rejected_posters = {"/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg"}
+              candidates = [p for p in candidates if p["file_path"] != path and p["file_path"] not in rejected_posters and p["width"] >= minimum and p["height"] >= minimum*1.5][:10]
               chosen = {}
               for p in candidates:
                   if len(chosen)==len(active):
