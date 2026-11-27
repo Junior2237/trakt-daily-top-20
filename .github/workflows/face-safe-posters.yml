@@ -19,7 +19,7 @@ permissions:
 jobs:
   catalog:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -63,6 +63,7 @@ jobs:
           REJECTED_POSTERS = {"/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg"}
           text_counts = {"clear":0,"text":0,"unknown":0}
           count_lock = threading.Lock()
+          assessments = {}
           def credential(name):
               value = os.environ.get(name, "").strip()
               if not value or any(c.isspace() or ord(c) < 32 or ord(c) >= 127 for c in value):
@@ -112,24 +113,45 @@ jobs:
           @lru_cache(maxsize=2048)
           def detect(path):
               try:
-                  response = requests.get("https://image.tmdb.org/t/p/w500" + path, timeout=18)
+                  response = requests.get("https://image.tmdb.org/t/p/w780" + path, timeout=20)
                   response.raise_for_status()
-                  image = cv2.imdecode(np.frombuffer(response.content, dtype=np.uint8), cv2.IMREAD_COLOR)
+                  image = cv2.imdecode(np.frombuffer(response.content,dtype=np.uint8),cv2.IMREAD_COLOR)
                   if image is None:
                       return None
-                  h, w = image.shape[:2]
-                  if not hasattr(local, "detector"):
-                      local.detector = cv2.FaceDetectorYN.create(model_file, "", (w, h), 0.72, 0.3, 5000)
-                  local.detector.setInputSize((w, h))
-                  _, faces = local.detector.detect(image)
+                  h,w = image.shape[:2]
+                  if not hasattr(local,"detector"):
+                      local.detector = cv2.FaceDetectorYN.create(model_file,"",(w,h),.62,.3,5000)
                   boxes = []
-                  if faces is not None:
+                  def scan(frame, ox, oy, fw, fh, max_side, mirror=False):
+                      scale=min(1,max_side/max(frame.shape[:2]))
+                      if scale < 1:
+                          frame=cv2.resize(frame,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+                      ih,iw=frame.shape[:2]
+                      if mirror:
+                          frame=cv2.flip(frame,1)
+                      local.detector.setInputSize((iw,ih))
+                      _,faces=local.detector.detect(frame)
+                      if faces is None:
+                          return
                       for face in faces:
-                          x, y, fw, fh = map(float, face[:4])
-                          if fw * fh / (w * h) >= .0015:
-                              boxes.append((x/w, y/h, (x+fw)/w, (y+fh)/h))
-                  return (w/h, boxes)
-              except (requests.RequestException, cv2.error, ValueError):
+                          x,y,bw,bh=map(float,face[:4])
+                          if mirror:
+                              x=iw-x-bw
+                          box=((ox+x/iw*fw)/w,(oy+y/ih*fh)/h,(ox+(x+bw)/iw*fw)/w,(oy+(y+bh)/ih*fh)/h)
+                          area=(box[2]-box[0])*(box[3]-box[1])
+                          if area<.0015:
+                              continue
+                          if any(intersection(box,b)/max(1e-9,min(area,(b[2]-b[0])*(b[3]-b[1])))>.75 for b in boxes):
+                              continue
+                          boxes.append(box)
+                  scan(image,0,0,w,h,960)
+                  scan(image,0,0,w,h,640,True)
+                  # An overlapping lower crop helps detect unusually large or
+                  # partially cropped faces in the title zone (e.g. Pluribus).
+                  y=int(h*.35)
+                  scan(image[y:,:],0,y,w,h-y,960)
+                  return (w/h,boxes)
+              except (requests.RequestException,cv2.error,ValueError):
                   return None
 
           def text_regions(image):
@@ -228,7 +250,7 @@ jobs:
 
           ZONES = {
               "top20": [(2/3, (.04,.68,.96,.96)), (5/6, (.04,.68,.96,.96))],
-              "trending": [(4/5, (.04,.73,.78,.95)), (2/3, (.04,.68,.96,.96)), (5/6, (.04,.68,.96,.96))]
+              "trending": [(4/5, (.04,.73,.96,.97))]
           }
 
           def max_risk(detection, layout):
@@ -255,43 +277,60 @@ jobs:
                   return max(premium,key=lambda p:(poster_tier(p),p["width"]*p["height"],p.get("vote_average") or 0,p.get("vote_count") or 0))
               return max(records,key=lambda p:(p.get("vote_average") or 0,p["width"]*p["height"]),default=None)
 
-          def face_choices(records, rule):
+          def face_choices(records,rule):
               if rule.get("posterPath") or rule.get("posterPaths") or rule.get("strategy") in ("episodeStill","alternateBackdrop"):
-                  return {}
-              baseline = choose_baseline(records)
+                  return {}, "manual"
+              baseline=choose_baseline(records)
               if not baseline:
-                  return {}
-              path = baseline["file_path"]
-              original = detect(path)
-              if original is None or not original[1]:
-                  return {}
-              risks = {layout:max_risk(original,layout) for layout in ZONES}
-              active = [layout for layout,v in risks.items() if v is not None and v >= .12]
-              if not active:
-                  return {}
-              # Keep at least 1000x1500 for premium rails, and never replace a low-res
-              # original with an even lower-res image.
-              minimum = min(1000,baseline["width"])
-              candidates = sorted(records,key=lambda p:(poster_tier(p),p["width"]*p["height"],p.get("vote_average") or 0),reverse=True)
-              candidates = [p for p in candidates if p["file_path"] != path and p["file_path"] not in REJECTED_POSTERS and p["width"] >= minimum and p["height"] >= minimum*1.5][:10]
-              chosen = {}
+                  return {}, "no eligible portrait"
+              path=baseline["file_path"]
+              minimum=min(1000,baseline["width"])
+              unique={}
+              for p in sorted(records,key=lambda p:(poster_tier(p),p["width"]*p["height"],p.get("vote_average") or 0),reverse=True):
+                  if p["width"]>=minimum and p["height"]>=minimum*1.5 and p["file_path"] not in REJECTED_POSTERS:
+                      unique.setdefault(p["file_path"],p)
+              # Start with the original, but always examine alternatives even
+              # when the detector could not locate a face in that original.
+              candidates=[baseline]+[p for key,p in unique.items() if key!=path][:15]
+              original=detect(path)
+              baseline_risks={layout:max_risk(original,layout) for layout in ZONES}
+              best={}
+              unknown=[]
+              screened=0
               for p in candidates:
-                  if len(chosen)==len(active):
-                      break
-                  detection = detect(p["file_path"])
-                  eligible = {}
-                  for layout in active:
-                      if layout in chosen:
-                          continue
-                      value = max_risk(detection,layout)
-                      if value is not None and value <= .04 and risks[layout]-value >= .10:
-                          eligible[layout] = value
-                  # Only evaluate scene text after the cheaper face filter.
-                  if not eligible or text_check(p["file_path"]) != "clear":
+                  pp=p["file_path"]
+                  detection=original if pp==path else detect(pp)
+                  if detection is None:
                       continue
-                  for layout,value in eligible.items():
-                      chosen[layout] = {"baseline":path,"posterPath":p["file_path"],"before":round(risks[layout],3),"after":round(value,3),"textCheck":"clear","textModel":"ppocrv3-en"}
-              return chosen
+                  risks={layout:max_risk(detection,layout) for layout in ZONES}
+                  safe=[layout for layout in ZONES if risks[layout] is not None and risks[layout]<=.04]
+                  if not safe and detection[1]:
+                      continue
+                  if text_check(pp)!="clear":
+                      continue
+                  screened+=1
+                  if not detection[1]:
+                      # No face found is not proof of safe composition. Keep
+                      # this only as a cautious fallback for non-character art.
+                      unknown.append(p)
+                      continue
+                  for layout in safe:
+                      score=(poster_tier(p),min(p["width"],2000)*min(p["height"],3000),-risks[layout],p.get("vote_average") or 0)
+                      if layout not in best or score>best[layout][0]:
+                          best[layout]=(score,p,risks[layout])
+                  # Candidates are resolution ordered; stop once a safe,
+                  # screened portrait exists for both layouts.
+                  if len(best)==len(ZONES):
+                      break
+              chosen={}
+              for layout,(_,p,r) in best.items():
+                  before=baseline_risks[layout]
+                  chosen[layout]={"baseline":path,"posterPath":p["file_path"],"before":None if before is None else round(before,3),"after":round(r,3),"textCheck":"clear","textModel":"ppocrv3-en","faceCheck":"clear","selection":"confirmed" if p["file_path"]==path else "alternate"}
+              # Do not publish a false face-safe assertion for a no-face image.
+              # An unresolved title keeps its existing artwork, is reported,
+              # and will be reevaluated on later scheduled runs.
+              status="verified" if len(best)==len(ZONES) else "partial" if best else "unresolved"
+              return chosen,status
 
           @lru_cache(maxsize=512)
           def artwork(kind, tmdb_id):
@@ -326,7 +365,8 @@ jobs:
                       clean.append(p)
               clean.sort(key=lambda p: (min(p["width"], 2000)*min(p["height"], 3000), p.get("vote_average") or 0), reverse=True)
               poster_paths = list(dict.fromkeys(p["file_path"] for p in clean))
-              return {"logos": logo_paths[:5], "posters": poster_paths[:6], "rule": rule, "faces": face_choices(clean,rule)}
+              selected,status=face_choices(clean,rule)
+              return {"logos":logo_paths[:5],"posters":poster_paths[:6],"rule":rule,"faces":selected,"status":status}
 
           def enrich(entry):
               kind, row = entry
@@ -357,8 +397,9 @@ jobs:
               return " · ".join(f"[{label} {i+1}]({CDN}{p})" for i,p in enumerate(paths)) or "None"
 
           choices = {}
+          unresolved = {}
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out, ThreadPoolExecutor(max_workers=4) as pool:
-              out.write("# Rex automatic face-safe posters\n\nFace boxes are compared with conservative logo zones after center-cropping. Only face improvements that also pass mandatory printed-text screening are selected. No identity recognition is performed.\n")
+              out.write("# Rex automatic face-safe posters\n\nFace boxes are compared with conservative logo zones after center-cropping. Every eligible title is evaluated, including the original artwork. Verified selections require a detected face outside the logo area and a clear printed-text screen. No identity recognition is performed.\n")
               for name, source, limit, mixed in lists:
                   out.write(f"\n## {name}\n\n| Title / TMDB ID | Logos | Textless posters |\n|---|---|---|\n")
                   seen, count, tv_count = set(), 0, 0
@@ -378,13 +419,15 @@ jobs:
                           rule = art["rule"]
                           if art["faces"]:
                               choices[f"{kind}:{ident}"] = {"title":title,"layouts":art["faces"]}
+                          if art["status"] not in ("manual","verified"):
+                              unresolved[f"{kind}:{ident}"]={"title":title,"status":art["status"]}
                           layout = "top20" if limit == 20 else "trending"
                           override = (rule.get("posterPaths") or {}).get(layout) or rule.get("posterPath")
                           if mixed and kind == "tv" and ident == 244447:
                               override = "/rnu5OUtv5X865QEmrdqYEmzZiT2.jpg"
                           pin = f"[Pinned]({CDN}{override}) · " if valid_path(override, "(jpg|jpeg|png|webp)") else ""
                           change = art["faces"].get(layout)
-                          auto = f"[Face-safe]({CDN}{change['posterPath']}) ({change['before']:.0%} → {change['after']:.0%} overlap) · " if change else ""
+                          auto = f"[Verified]({CDN}{change['posterPath']}) ({change['after']:.0%} overlap; {change['selection']}) · " if change else f"{art['status']} · "
                           out.write(f"| {title} ({kind}:{ident}) | {links(art['logos'], 'Logo')} | {pin}{auto}{links(art['posters'], 'Poster')} · [Gallery]({gallery}) |\n")
                           count += 1
                           if count >= limit:
@@ -396,16 +439,19 @@ jobs:
                   print(f"{name}: {count}/{limit}")
           # Publish only a small JSON manifest with public TMDB paths and scores.
           # Never overwrite the manually curated artwork registry.
-          if any(c.get("textCheck") != "clear" or c.get("textModel") != "ppocrv3-en" for r in choices.values() for c in r["layouts"].values()):
+          if any(c.get("textCheck") != "clear" or c.get("textModel") != "ppocrv3-en" or c.get("faceCheck") != "clear" for r in choices.values() for c in r["layouts"].values()):
               raise RuntimeError("Refusing to publish an unchecked replacement")
-          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v2","generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts}
+          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v3","generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
           with open("face_safe_posters.json","w",encoding="utf-8") as file:
               json.dump(manifest,file,ensure_ascii=False,indent=2)
               file.write("\n")
-          print(f"Face-safe and text-screened improvements for {len(choices)} unique titles")
+          print(f"Face-safe and text-screened selections for {len(choices)} unique titles; unresolved: {len(unresolved)}")
           print("Scene-text screening counts:",json.dumps(text_counts))
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as out:
               out.write(f"\n## Mandatory scene-text screening\n\nClear: {text_counts['clear']} · Rejected for text: {text_counts['text']} · Unavailable/unknown: {text_counts['unknown']}\n")
+              out.write("\n## Unresolved artwork (existing poster retained)\n\n")
+              for row in unresolved.values():
+                  out.write(f"- {row['title']}: {row['status']}\n")
           token = os.environ.get("PUBLISH_TOKEN","").strip()
           if not token:
               raise RuntimeError("Set REX_ARTWORK_PUBLISH_TOKEN with Contents write access to rex-poster-test")
