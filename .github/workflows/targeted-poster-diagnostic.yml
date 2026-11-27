@@ -28,13 +28,11 @@ jobs:
               r=requests.get("https://api.themoviedb.org/3/"+path,headers=headers,params=params,timeout=20)
               r.raise_for_status()
               return r.json()
-          search=get("search/tv",{"query":"Pluribus","language":"en-US"})
-          show=next(x for x in search["results"] if x["name"].lower()=="pluribus")
-          titles=[("movie",1597,"Meet the Parents"),("tv",show["id"],"Pluribus")]
-          pinned=["/8P1zuBFVZjbJNP3xM2C91WNPohD.jpg","/t6Qs4qaANlikve2OmO0s3U1w9nv.jpg","/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg"]
+          titles=[("tv",302837,"Toos: The Van der Valk Kidnapping")]
+          pinned=[]
           for kind,ident,title in titles:
               data=get(f"{kind}/{ident}/images")
-              records=[p for p in data["posters"] if p.get("iso_639_1") is None and p["width"]>=600 and p["height"]>=900 and .60<=p["width"]/p["height"]<=.75]
+              records=data.get("posters",[])+data.get("backdrops",[])
               records.sort(key=lambda p:(p["width"]*p["height"],p.get("vote_average") or 0),reverse=True)
               paths=list(dict.fromkeys((pinned if kind=="movie" else [])+[p["file_path"] for p in records]))[:18]
               print("TITLE",kind,ident,title,"CANDIDATES",len(records))
@@ -54,7 +52,8 @@ jobs:
                           x=(i%3)*140;y=(i//3)*230
                           sheet.paste(im,(x,y))
                           draw.text((x+4,y+212),str(start+i+1),fill="white")
-                          print("CANDIDATE",kind,ident,start+i+1,p)
+                          rec=next((q for q in records if q["file_path"]==p),{})
+                          print("CANDIDATE",kind,ident,start+i+1,p,rec.get("width"),rec.get("height"),rec.get("iso_639_1"))
                   buf=io.BytesIO()
                   sheet.save(buf,format="JPEG",quality=80)
                   print("CONTACT_SHEET",kind,ident,start,base64.b64encode(buf.getvalue()).decode())
