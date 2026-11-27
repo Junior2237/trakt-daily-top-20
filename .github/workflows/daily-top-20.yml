@@ -35,6 +35,7 @@ jobs:
           import json
           import time
           import base64
+          import re
           import requests
 
           from datetime import datetime, timezone
@@ -381,6 +382,67 @@ jobs:
                   response, "TMDB metadata"
               ).json()
 
+          # Shared artwork registry: public paths only, no credentials.
+          logo_rules = None
+
+          def load_logo_rules():
+              global logo_rules
+              if logo_rules is None:
+                  response = request(
+                      "GET",
+                      "https://raw.githubusercontent.com/Junior2237/rex-poster-test/refs/heads/main/artwork_overrides.json"
+                  )
+                  data = check(response, "Artwork registry").json()
+                  if data.get("schemaVersion") != 1 or not isinstance(data.get("overrides"), dict):
+                      raise RuntimeError("Invalid artwork registry. Existing lists preserved.")
+                  logo_rules = data["overrides"]
+              return logo_rules
+
+          def logo_paths(images):
+              records = (images or {}).get("logos") or []
+              records = [
+                  r for r in records
+                  if isinstance(r, dict)
+                  and isinstance(r.get("file_path"), str)
+                  and re.fullmatch(r"/[A-Za-z0-9_-]+[.]png", r["file_path"], re.I)
+              ]
+              records.sort(key=lambda r: (
+                  2 if r.get("iso_639_1") == "en" else 1 if r.get("iso_639_1") is None else 0,
+                  (r.get("width") or 0) * (r.get("height") or 0)
+              ), reverse=True)
+              return list(dict.fromkeys(r["file_path"] for r in records))
+
+          def eligible_logos(config, tmdb_id, details):
+              media_type = config["tmdb"]
+              rule = load_logo_rules().get(f"{media_type}:{tmdb_id}") or {}
+              chosen = rule.get("logoPath")
+              paths = logo_paths(details.get("images"))
+              if not paths or (chosen and chosen not in paths):
+                  gallery = tmdb_request(f"/{media_type}/{tmdb_id}/images")
+                  paths = list(dict.fromkeys(paths + logo_paths(gallery)))
+              manual_required = rule.get("requireManualLogo") or (media_type == "movie" and tmdb_id == 950237)
+              if manual_required and chosen not in paths:
+                  return []
+              if chosen in paths:
+                  paths.remove(chosen)
+                  paths.insert(0, chosen)
+              return paths
+
+          def write_logo_catalog(name, selected):
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if not summary:
+                  return
+              with open(summary, "a", encoding="utf-8") as output:
+                  output.write(f"\n### {name} — title logo catalog\n\n")
+                  output.write("| Title | Logo choices (TMDB) |\n|---|---|\n")
+                  for entry in selected:
+                      title = entry["title"].replace("|", " ").replace("\n", " ")
+                      links = " · ".join(
+                          f"[{'Selected' if i == 0 else 'Option ' + str(i+1)}](https://image.tmdb.org/t/p/original{path})"
+                          for i, path in enumerate(entry["logos"][:5])
+                      )
+                      output.write(f"| {title} | {links} |\n")
+
           def validate_availability(config, tmdb_id):
 
               media_type = config["tmdb"]
@@ -388,7 +450,9 @@ jobs:
               details = tmdb_request(
                   f"/{media_type}/{tmdb_id}",
                   params={
-                      "append_to_response": "external_ids"
+                      "append_to_response": "external_ids,images",
+                      "language": "en-US",
+                      "include_image_language": "en,null"
                   }
               )
 
@@ -701,6 +765,12 @@ jobs:
 
                           continue
 
+                      logos = eligible_logos(config, tmdb_id, details)
+
+                      if not logos:
+                          print(f"EXCLUDED: {title} | No eligible title logo")
+                          continue
+
                       trakt_id = resolve_trakt_id(
                           config,
                           tmdb_id,
@@ -726,7 +796,8 @@ jobs:
                           "id": trakt_id,
                           "title": title,
                           "period": period,
-                          "source_rank": int(entry["rank"])
+                          "source_rank": int(entry["rank"]),
+                          "logos": logos
                       }
 
                       print(
@@ -1188,6 +1259,8 @@ jobs:
               print(f"\nSUCCESS: {name}")
               print("Total titles: 20/20")
               print("Digital availability verified: YES")
+              print("Title logo eligibility verified: YES")
+              write_logo_catalog(name, selected)
               print("Ranking order verified: YES")
 
               return counts
@@ -1196,13 +1269,14 @@ jobs:
           # MAIN EXECUTION
           # ==========================================
 
-          print("Starting JustWatch Top 20 v6.5")
+          print("Starting JustWatch Top 20 v6.6")
 
           print("Primary source: Global Daily")
           print("Fallback 1: Global Weekly")
           print("Fallback 2: Global Monthly")
           print("Strict list size: 20")
-          print("Artwork independent of list eligibility")
+          print("Title logo required; poster availability independent of eligibility")
+          load_logo_rules()
           print("Automatic refresh: Every 4 hours")
 
           check_token_expiration()
