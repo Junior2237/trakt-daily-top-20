@@ -2,6 +2,10 @@ name: Rex Face-Safe Posters
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/face-safe-posters.yml'
   push:
     branches: [main]
     paths:
@@ -10,7 +14,7 @@ on:
     - cron: '37 */4 * * *'
 
 concurrency:
-  group: rex-face-safe-posters
+  group: rex-face-safe-posters-${{ github.ref_name }}
   cancel-in-progress: true
 
 permissions:
@@ -18,6 +22,7 @@ permissions:
 
 jobs:
   catalog:
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'artwork-stabilization') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -28,6 +33,7 @@ jobs:
         run: python -m pip install requests opencv-python-headless==4.12.0.88 numpy==2.2.6
       - name: Analyze all seven lists and publish face-safe selections
         env:
+          REGISTRY_REF: ${{ github.head_ref || github.ref_name }}
           TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
           MDBLIST_API_KEY: ${{ secrets.MDBLIST_API_KEY }}
           TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
@@ -85,7 +91,7 @@ jobs:
                   return r.json()
               raise RuntimeError("API temporarily unavailable")
 
-          registry = get("https://raw.githubusercontent.com/Junior2237/rex-poster-test/refs/heads/main/artwork_overrides.json")
+          registry = get(f"https://raw.githubusercontent.com/Junior2237/rex-poster-test/refs/heads/{os.environ['REGISTRY_REF']}/artwork_overrides.json")
           if not registry or registry.get("schemaVersion") != 1:
               raise RuntimeError("Artwork registry unavailable")
           rules = registry["overrides"]
@@ -96,7 +102,7 @@ jobs:
           token = credential("PUBLISH_TOKEN")
           api = "https://api.github.com/repos/Junior2237/rex-poster-test/contents/face_safe_posters.json"
           headers = {"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
-          current = requests.get(api,headers=headers,params={"ref":"main"},timeout=25)
+          current = requests.get(api,headers=headers,params={"ref":os.environ["REGISTRY_REF"]},timeout=25)
           if current.status_code != 200:
               raise RuntimeError(f"Manifest read failed (HTTP {current.status_code})")
           current_file = current.json()
@@ -111,6 +117,8 @@ jobs:
                   layouts={k:v for k,v in row.get("layouts",{}).items() if k in ("top20","trending") and valid_lock(v)}
                   if layouts:
                       locked[key]={"title":row.get("title",""),"layouts":layouts}
+          if not locked or locked != previous.get("overrides"):
+              raise RuntimeError("Existing approvals failed validation; refusing to replace the registry")
           print(f"Loaded {len(locked)} existing verified artwork locks")
 
           def trakt_rows(kind, slug=None, chart=None):
@@ -291,9 +299,8 @@ jobs:
               for x1,y1,x2,y2 in faces:
                   box = ((x1-left)/cw, (y1-top)/ch, (x2-left)/cw, (y2-top)/ch)
                   area = max(1e-9, (box[2]-box[0])*(box[3]-box[1]))
-                  # A face clipped by the card crop is also a poor composition.
-                  clipped = 1-intersection(box, (0,0,1,1))/area
-                  worst = max(worst, intersection(box, zone)/area, clipped)
+                  # Only the projected face area beneath the logo counts.
+                  worst = max(worst, intersection(box, zone)/area)
               return min(1, worst)
 
           ZONES = {
@@ -355,7 +362,7 @@ jobs:
                   if detection is None:
                       continue
                   risks={layout:max_risk(detection,layout) for layout in ZONES}
-                  safe=[layout for layout in ZONES if layout not in chosen and risks[layout] is not None and risks[layout]<=.04]
+                  safe=[layout for layout in ZONES if layout not in chosen and risks[layout] is not None and risks[layout]==0]
                   if not safe or text_fn(pp)!="clear":
                       continue
                   for layout in safe:
@@ -474,120 +481,6 @@ jobs:
           def links(paths, label):
               return " · ".join(f"[{label} {i+1}]({CDN}{p})" for i,p in enumerate(paths)) or "None"
 
-          # One-time comparison of the pixels actually delivered to oversized Rex
-          # cards. Unlike native-resolution audits, no size threshold or failed
-          # quality test can remove any existing title or layout.
-          DISPLAY_AUDIT_VERSION=1
-          DISPLAY_AUDIT_BATCH=10
-
-          def display_detail(gray):
-              if gray is None or gray.ndim!=2 or min(gray.shape)<100:
-                  return None
-              h,w=gray.shape
-              # Match the center crop of the 4:5 oversized card. Compute
-              # at the common delivered scale, never upscale a smaller image.
-              ch=min(h,round(w/.8))
-              y=(h-ch)//2
-              gray=gray[y:y+ch,:]
-              scale=min(1,780/w)
-              if scale<1:
-                  gray=cv2.resize(gray,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
-              # Light prefilter suppresses JPEG noise and isolated grain.
-              g=cv2.GaussianBlur(gray,(3,3),.65).astype(np.float32)/255
-              b=cv2.GaussianBlur(g,(0,0),1.8)
-              def energy(a):
-                  x=cv2.Sobel(a,cv2.CV_32F,1,0,ksize=3)/8
-                  y=cv2.Sobel(a,cv2.CV_32F,0,1,ksize=3)/8
-                  return np.sqrt(x*x+y*y)
-              e=energy(g)
-              eb=energy(b)
-              threshold=max(.018,float(np.percentile(e,80)))
-              mask=e>=threshold
-              if int(mask.sum())<max(100,int(e.size*.002)):
-                  return None
-              # Ratio measures edge definition independently of raw contrast;
-              # avoid a saturated 0..1 sharpness score.
-              acuity=float(np.median(e[mask]/np.maximum(eb[mask],.008)))
-              strength=float(np.percentile(e[mask],60))
-              return {"score":round(acuity,5),"edgeStrength":round(strength,5),"width":int(w),"height":int(h)}
-
-          @lru_cache(maxsize=512)
-          def rendered_detail(path):
-              try:
-                  r=requests.get("https://image.tmdb.org/t/p/w780"+path,timeout=15)
-                  r.raise_for_status()
-                  gray=cv2.imdecode(np.frombuffer(r.content,dtype=np.uint8),cv2.IMREAD_GRAYSCALE)
-                  return display_detail(gray)
-              except (requests.RequestException,cv2.error,ValueError,TypeError):
-                  return None
-
-          def better_display(old,new):
-              return bool(old and new and new["score"]>=old["score"]*1.15 and new["score"]-old["score"]>=.12 and new["edgeStrength"]>=old["edgeStrength"]*.85)
-
-          # Blur control: identical artwork with added blur must not be upgraded.
-          test_img=np.full((1170,780),30,np.uint8)
-          for x in range(40,760,40):
-              cv2.line(test_img,(x,20),(x,1150),220,4)
-          assert display_detail(test_img)["score"]>display_detail(cv2.GaussianBlur(test_img,(0,0),3))["score"]
-          assert not better_display({"score":2.0,"edgeStrength":.1},{"score":2.1,"edgeStrength":.1})
-          assert better_display({"score":2.0,"edgeStrength":.1},{"score":2.4,"edgeStrength":.1})
-          print("Rendered-size edge-detail comparison self-tests passed")
-
-          def audit_display(entry):
-              key,row=entry
-              kind,ident=key.split(":")
-              old=row["layouts"]
-              pending={layout:c for layout,c in old.items() if c.get("displayAuditVersion")!=DISPLAY_AUDIT_VERSION}
-              if not pending:
-                  return key,row,[]
-              # One full TMDB gallery. Compare language-neutral candidates first
-              # but retain the mandatory scene-text scan for every replacement.
-              full=get(TMDB+f"/{kind}/{ident}/images",HEADERS)
-              if not isinstance(full,dict) or not isinstance(full.get("posters"),list):
-                  return key,row,[]
-              unique={}
-              for p in full["posters"]:
-                  w,h=p.get("width") or 0,p.get("height") or 0
-                  if valid_path(p.get("file_path"),"(jpg|jpeg|png|webp)") and p["file_path"] not in REJECTED_POSTERS and w>=600 and h>=900 and .60<=w/h<=.75:
-                      unique[p["file_path"]]=p
-              candidates=sorted(unique.values(),key=lambda p:(p.get("iso_639_1") is None,quality_score(p)),reverse=True)[:32]
-              measured=[]
-              for p in candidates:
-                  q=rendered_detail(p["file_path"])
-                  if q:
-                      measured.append((p,q))
-              measured.sort(key=lambda item:(item[1]["score"],quality_score(item[0])),reverse=True)
-              chosen=dict(old)
-              changes=[]
-              for layout,c in pending.items():
-                  baseline=rendered_detail(c["posterPath"])
-                  if baseline is None:
-                      continue
-                  chosen[layout]={**c,"displayAuditVersion":DISPLAY_AUDIT_VERSION,"displayDetail":baseline}
-                  for p,q in measured:
-                      pp=p["file_path"]
-                      if pp==c["posterPath"] or not better_display(baseline,q):
-                          continue
-                      detection=detect(pp)
-                      overlap=max_risk(detection,layout)
-                      if overlap is None or overlap>.04 or text_check(pp)!="clear":
-                          continue
-                      chosen[layout]={"baseline":c["posterPath"],"posterPath":pp,"before":c["after"],"after":round(overlap,3),"textCheck":"clear","textModel":"ppocrv3-en","faceCheck":"clear","selection":"alternate","faceCount":len(detection[1]),"faceAssessment":"no_faces_detected" if not detection[1] else "overlap_within_limit","width":p["width"],"height":p["height"],"displayAuditVersion":DISPLAY_AUDIT_VERSION,"displayDetail":q,"displayPreviousDetail":baseline}
-                      changes.append({"title":row["title"],"layout":layout,"from":c["posterPath"],"to":pp,"old":baseline,"new":q})
-                      break
-                  print("RENDERED COMPARISON",json.dumps({"title":row["title"],"layout":layout,"old":c["posterPath"],"oldDetail":baseline,"measured":len(measured),"bestCandidates":[{"path":p["file_path"],"detail":q} for p,q in measured[:3]],"selected":chosen[layout]["posterPath"]}),flush=True)
-              return key,{**row,"layouts":chosen},changes
-
-          # Start with the reported examples, then audit all titles by a stable
-          # queue. This only changes audit order, not candidate eligibility.
-          reported={"movie:1153576","tv:244447"}
-          pending=sorted([(key,row) for key,row in locked.items() if any(c.get("displayAuditVersion")!=DISPLAY_AUDIT_VERSION for c in row["layouts"].values())],key=lambda e:(e[0] not in reported,e[0]))
-          display_upgrades=[]
-          with ThreadPoolExecutor(max_workers=4) as pool:
-              for key,row,changes in pool.map(audit_display,pending[:DISPLAY_AUDIT_BATCH]):
-                  locked[key]=row
-                  display_upgrades.extend(changes)
-          print("RENDERED SIZE UPGRADES",json.dumps(display_upgrades),flush=True)
           choices = dict(locked)
           unresolved = {}
           # Reassess formerly pinned titles even if absent from current charts.
@@ -641,9 +534,9 @@ jobs:
           # Never overwrite the manually curated artwork registry.
           if any(c.get("posterPath") in REJECTED_POSTERS or c.get("textCheck") != "clear" or c.get("textModel") != "ppocrv3-en" or c.get("faceCheck") != "clear" for r in choices.values() for c in r["layouts"].values()):
               raise RuntimeError("Refusing to publish an unchecked replacement")
-          if any(layout not in choices.get(key,{}).get("layouts",{}) for key,row in locked.items() for layout in row["layouts"]):
-              raise RuntimeError("Refusing to remove a verified catalog selection")
-          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v5","displayAuditVersion":DISPLAY_AUDIT_VERSION,"displayUpgrades":display_upgrades,"generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
+          if any(choices.get(key,{}).get("layouts",{}).get(layout) != approval for key,row in json.loads(base64.b64decode(current_file["content"]))["overrides"].items() for layout,approval in row["layouts"].items()):
+              raise RuntimeError("Refusing to replace or remove an approved catalog selection")
+          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v5","registryPolicy":"append-only-v1","generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
           with open("face_safe_posters.json","w",encoding="utf-8") as file:
               json.dump(manifest,file,ensure_ascii=False,indent=2)
               file.write("\n")
@@ -655,7 +548,13 @@ jobs:
               for row in unresolved.values():
                   out.write(f"- {row['title']}: {row['status']}\n")
           # Commit against the SHA read before analysis, never a newer snapshot.
-          payload = {"message":"Refresh automatic face-safe poster selections","branch":"main","sha":current_file["sha"],"content":base64.b64encode((json.dumps(manifest,ensure_ascii=False,indent=2)+"\n").encode()).decode()}
+          payload = {"message":"Refresh automatic face-safe poster selections","branch":os.environ["REGISTRY_REF"],"sha":current_file["sha"],"content":base64.b64encode((json.dumps(manifest,ensure_ascii=False,indent=2)+"\n").encode()).decode()}
+          if previous.get("registryPolicy") == "append-only-v1" and previous["overrides"] == choices and previous.get("unresolved") == unresolved:
+              print("No registry changes to publish")
+              raise SystemExit(0)
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              print("Validated staging catalog; publication disabled for pull requests")
+              raise SystemExit(0)
           result = requests.put(api,headers=headers,json=payload,timeout=25)
           if result.status_code not in (200,201):
               raise RuntimeError(f"Manifest publish failed (HTTP {result.status_code}); check REX_ARTWORK_PUBLISH_TOKEN Contents write permission")
