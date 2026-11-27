@@ -155,11 +155,7 @@ jobs:
                           gallery = f"https://www.themoviedb.org/{kind}/{ident}/images/posters"
                           rule = art["rule"]
                           layout = "top20" if limit == 20 else "trending"
-                          override = (rule.get("posterPaths") or {}).get(layout) or rule.get("posterPath")
-                          if mixed and kind == "tv" and ident == 244447:
-                              override = "/rnu5OUtv5X865QEmrdqYEmzZiT2.jpg"
-                          pin = f"[Pinned]({CDN}{override}) · " if valid_path(override, "(jpg|jpeg|png|webp)") else ""
-                          out.write(f"| {title} ({kind}:{ident}) | {links(art['logos'], 'Logo')} | {pin}{links(art['posters'], 'Poster')} · [Gallery]({gallery}) |\n")
+                          out.write(f"| {title} ({kind}:{ident}) | {links(art['logos'], 'Logo')} | {links(art['posters'], 'Poster')} · [Gallery]({gallery}) |\n")
                           count += 1
                           if count >= limit:
                               break

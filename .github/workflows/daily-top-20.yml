@@ -419,10 +419,6 @@ jobs:
           def eligible_textless(config, tmdb_id):
               global artwork_manifest
               key = f"{config['tmdb']}:{tmdb_id}"
-              rule = load_logo_rules().get(key) or {}
-              manual = (rule.get("posterPaths") or {}).get("top20") or rule.get("posterPath")
-              if rule.get("strategy") == "fixed" and isinstance(manual,str) and re.fullmatch(r"/[A-Za-z0-9_-]+[.](jpg|jpeg|png|webp)",manual,re.I):
-                  return manual
               if artwork_manifest is None:
                   response = request("GET", "https://raw.githubusercontent.com/Junior2237/rex-poster-test/refs/heads/main/face_safe_posters.json", params={"refresh":str(int(time.time()))})
                   artwork_manifest = check(response,"Verified artwork manifest").json()
@@ -431,7 +427,9 @@ jobs:
               choice = ((artwork_manifest.get("overrides") or {}).get(key,{}).get("layouts") or {}).get("top20") or {}
               path = choice.get("posterPath")
               score = choice.get("after")
-              if isinstance(path,str) and re.fullmatch(r"/[A-Za-z0-9_-]+[.](jpg|jpeg|png|webp)",path,re.I) and choice.get("textCheck")=="clear" and choice.get("textModel")=="ppocrv3-en" and choice.get("faceCheck")=="clear" and isinstance(score,(int,float)) and 0<=score<=.04:
+              if path == "/iXFOL9hCoCHFGACjJSIrY8eLlSY.jpg":
+                  return None
+              if isinstance(path,str) and re.fullmatch(r"/[A-Za-z0-9_-]+[.](jpg|jpeg|png|webp)",path,re.I) and choice.get("textCheck")=="clear" and choice.get("textModel")=="ppocrv3-en" and choice.get("faceCheck")=="clear" and choice.get("selection") in ("confirmed","alternate") and isinstance(score,(int,float)) and 0<=score<=.04:
                   return path
               return None
 
