@@ -315,15 +315,17 @@ jobs:
               w,h = p["width"],p["height"]
               if not .63 <= w/h <= .71:
                   return 0
-              for tier, minimum in ((4,2000),(3,1600),(2,1200),(1,1000)):
+              for tier, minimum in ((6,2560),(5,2160),(4,2000),(3,1600),(2,1200),(1,1000)):
                   if w >= minimum and h >= minimum*1.5:
                       return tier
               return 0
 
-          QUALITY_VERSION = 2
-          MIN_POSTER_WIDTH = 1200
-          MIN_POSTER_HEIGHT = 1800
-          QUALITY_AUDIT_LIMIT = 12
+          QUALITY_VERSION = 3
+          MIN_POSTER_WIDTH = 2000
+          MIN_POSTER_HEIGHT = 3000
+          TARGET_POSTER_WIDTH = 2560
+          TARGET_POSTER_HEIGHT = 3840
+          QUALITY_AUDIT_LIMIT = 16
           QUALITY_SAMPLE = 5
           QUALITY_AUDIT_CANDIDATES = 18
           QUALITY_UPGRADE_MARGIN = 7.0
@@ -388,8 +390,9 @@ jobs:
               w,h=metrics["width"],metrics["height"]
               if w<600 or h<900:
                   return None
-              # Decoded dimensions, with diminishing returns above 2000x3000.
-              resolution=min(1.0,(min(w/2000,h/3000))**.8)
+              # Reward native portrait artwork up to a 3840-pixel long edge.
+              # Do not upscale, and do not mistake dimensions for sharpness.
+              resolution=min(1.0,(min(w/TARGET_POSTER_WIDTH,h/TARGET_POSTER_HEIGHT))**.8)
               votes=max(0,p.get("vote_count") or 0)
               rating=max(0,min(10,p.get("vote_average") or 0))
               adjusted=(votes*rating+5*5.0)/(votes+5)/10
@@ -401,7 +404,7 @@ jobs:
               score=assessed_quality(p,metrics)
               if score is None:
                   return None
-              return {"qualityVersion":QUALITY_VERSION,"qualityScore":score,"width":metrics["width"],"height":metrics["height"],"sharpness":metrics["sharpness"],"edgeEvidence":metrics["edgeEvidence"],"edgeDefinition":metrics["edgeDefinition"],"voteAverage":p.get("vote_average") or 0,"voteCount":p.get("vote_count") or 0}
+              return {"qualityVersion":QUALITY_VERSION,"qualityScore":score,"resolutionClass":"native-4k-portrait" if metrics["width"]>=TARGET_POSTER_WIDTH and metrics["height"]>=TARGET_POSTER_HEIGHT else "native-high-resolution","width":metrics["width"],"height":metrics["height"],"sharpness":metrics["sharpness"],"edgeEvidence":metrics["edgeEvidence"],"edgeDefinition":metrics["edgeDefinition"],"voteAverage":p.get("vote_average") or 0,"voteCount":p.get("vote_count") or 0}
 
           def meets_quality_floor(q):
               return bool(q and q.get("width",0)>=MIN_POSTER_WIDTH and q.get("height",0)>=MIN_POSTER_HEIGHT)
@@ -511,8 +514,8 @@ jobs:
           def selection_self_test():
               def p(path,w,h):
                   return {"file_path":path,"width":w,"height":h,"vote_average":7,"vote_count":20}
-              hi=p("/test-hi.jpg",2000,3000)
-              lo=p("/test-lo.jpg",1600,2400)
+              hi=p("/test-hi.jpg",2560,3840)
+              lo=p("/test-lo.jpg",2000,3000)
               face=(2/3,[(.25,.25,.35,.35)])
               faceless=(2/3,[])
               covered=(2/3,[(.25,.78,.35,.9)])
@@ -540,6 +543,9 @@ jobs:
               assert all(c["posterPath"]==hi["file_path"] for c in chosen.values())
               chosen,status=face_choices([hi,lo],{},existing,lambda _:faceless,lambda _:"text",measured.get,audit=True)
               assert all(c["posterPath"]==lo["file_path"] for c in chosen.values())
+              assert meets_quality_floor(metrics(lo,.8))
+              assert not meets_quality_floor(metrics(p("/test-2k.jpg",1600,2400),.8))
+              assert quality_record(hi,metrics(hi,.8))["resolutionClass"]=="native-4k-portrait"
               # A known low-resolution lock is excluded only after a complete
               # gallery scan; failure must preserve it, not pretend no art exists.
               tiny=p("/test-tiny.jpg",800,1200)
@@ -570,7 +576,9 @@ jobs:
               key,row=entry
               pending=[c for c in row.get("layouts",{}).values() if c.get("qualityAuditVersion")!=QUALITY_VERSION]
               known=[c.get("width") or 0 for c in pending if c.get("width")]
-              return (min(known) if known else 1250,key)
+              # Audit known substandard dimensions first; then unmeasured locks,
+              # and finally previously measured high-resolution images.
+              return (0 if known and min(known)<MIN_POSTER_WIDTH else 1 if not known else 2,min(known) if known else 0,key)
 
           pending_audits=sorted([(key,row) for key,row in locked.items() if any(c.get("qualityAuditVersion")!=QUALITY_VERSION for c in row.get("layouts",{}).values())],key=audit_priority)
           audit_keys={key for key,row in pending_audits[:QUALITY_AUDIT_LIMIT]}
@@ -675,7 +683,7 @@ jobs:
                           choices.pop(key,None)
                       if art["status"] not in ("verified","locked"):
                           unresolved[key]={"title":row["title"],"status":art["status"],"mode":"excluded"}
-          print(f"Quality audit batch: {len(audit_keys)} titles; queued before batch: {len(pending_audits)}")
+          print(f"Quality audit batch: {len(audit_keys)} titles; queued before batch: {len(pending_audits)}; native minimum {MIN_POSTER_WIDTH}x{MIN_POSTER_HEIGHT}, target {TARGET_POSTER_WIDTH}x{TARGET_POSTER_HEIGHT}")
           # Reassess formerly pinned titles even if absent from current charts.
           former_pins = [("movie",13963,"The Last Waltz"),("movie",1597,"Meet the Parents"),("movie",9089,"Home for the Holidays"),("tv",225171,"Pluribus"),("tv",244447,"The Hunting Wives")]
           for kind,ident,title in former_pins:
@@ -731,7 +739,7 @@ jobs:
           quality_exclusions=[{"title":row["title"],"layout":layout,"posterPath":c["posterPath"]} for key,row in locked.items() for layout,c in row["layouts"].items() if layout not in choices.get(key,{}).get("layouts",{})]
           print("Quality exclusions in this run:",json.dumps(quality_exclusions))
           print("Quality upgrades in this run:",json.dumps(quality_upgrades))
-          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v5","qualityVersion":QUALITY_VERSION,"qualityUpgrades":quality_upgrades,"qualityExclusions":quality_exclusions,"generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
+          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v5","qualityVersion":QUALITY_VERSION,"minimumOriginalResolution":{"width":MIN_POSTER_WIDTH,"height":MIN_POSTER_HEIGHT},"targetOriginalResolution":{"width":TARGET_POSTER_WIDTH,"height":TARGET_POSTER_HEIGHT},"qualityUpgrades":quality_upgrades,"qualityExclusions":quality_exclusions,"generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
           with open("face_safe_posters.json","w",encoding="utf-8") as file:
               json.dump(manifest,file,ensure_ascii=False,indent=2)
               file.write("\n")
