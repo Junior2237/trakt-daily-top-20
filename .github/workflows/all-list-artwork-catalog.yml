@@ -1,0 +1,165 @@
+name: All Rex lists - artwork catalog
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install dependency
+        run: python3 -m pip install requests
+      - name: Generate read-only artwork catalog
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+        run: |
+          python3 <<'PY'
+          import os, re, requests, time
+          from concurrent.futures import ThreadPoolExecutor
+          from functools import lru_cache
+
+          TMDB = "https://api.themoviedb.org/3"
+          TRAKT = "https://api.trakt.tv"
+          CDN = "https://image.tmdb.org/t/p/original"
+          HEADERS = {"Authorization": "Bearer " + os.environ["TMDB_TOKEN"], "Accept": "application/json"}
+          TRAKT_HEADERS = {"trakt-api-version": "2", "trakt-api-key": os.environ["TRAKT_CLIENT_ID"], "Accept": "application/json"}
+          def get(url, headers=None, params=None):
+              for attempt in range(4):
+                  r = requests.get(url, headers=headers, params=params, timeout=25)
+                  if r.status_code == 404:
+                      return None
+                  if r.status_code == 429 or r.status_code >= 500:
+                      time.sleep(min(15, 2 ** attempt))
+                      continue
+                  r.raise_for_status()
+                  return r.json()
+              raise RuntimeError("API temporarily unavailable")
+
+          registry = get("https://raw.githubusercontent.com/Junior2237/rex-poster-test/refs/heads/main/artwork_overrides.json")
+          if not registry or registry.get("schemaVersion") != 1:
+              raise RuntimeError("Artwork registry unavailable")
+          rules = registry["overrides"]
+
+          def trakt_rows(kind, slug=None, chart=None):
+              plural = "movies" if kind == "movie" else "shows"
+              if slug:
+                  rows = get(TRAKT + "/users/junior2237/lists/" + slug + "/items", TRAKT_HEADERS, {"page": 1, "limit": 100, "extended": "full"}) or []
+                  rows = sorted(rows, key=lambda row: row.get("rank") or 0)[:20]
+              else:
+                  rows = []
+                  for page in (1, 2):
+                      rows.extend(get(TRAKT + "/" + plural + "/" + chart, TRAKT_HEADERS, {"page": page, "limit": 40}) or [])
+              return [(kind, row.get("movie" if kind == "movie" else "show", row)) for row in rows]
+
+          def mixed_rows():
+              rows = []
+              for page in range(1, 6):
+                  data = get(TMDB + "/trending/all/day", HEADERS, {"language": "en-US", "page": page}) or {}
+                  rows.extend((r["media_type"], {"title": r.get("title") or r.get("name"), "ids": {"tmdb": r["id"]}}) for r in data.get("results", []) if r.get("media_type") in ("movie", "tv"))
+              return rows
+
+          def valid_path(path, ext):
+              return isinstance(path, str) and re.fullmatch(r"/[A-Za-z0-9_-]+[.]" + ext, path, re.I)
+
+          @lru_cache(maxsize=512)
+          def artwork(kind, tmdb_id):
+              data = get(TMDB + f"/{kind}/{tmdb_id}", HEADERS, {"language": "en-US", "append_to_response": "images", "include_image_language": "en,null"}) or {}
+              images = data.get("images") or {}
+              logos = images.get("logos") or []
+              posters = images.get("posters") or []
+              rule = rules.get(f"{kind}:{tmdb_id}", {})
+              if not logos or not posters:
+                  full = get(TMDB + f"/{kind}/{tmdb_id}/images", HEADERS) or {}
+                  logos += full.get("logos") or []
+                  posters += full.get("posters") or []
+              def logo_score(p):
+                  w, h = p.get("width") or 0, p.get("height") or 0
+                  ratio = w / h if w and h else 0
+                  fit = min(ratio / 3.2, 3.2 / ratio) if ratio else 0
+                  return (2 if p.get("iso_639_1") == "en" else 1 if p.get("iso_639_1") is None else 0, .85 * fit + .15 * min(1, w / 460, h / 144), w*h)
+              logos = sorted((p for p in logos if valid_path(p.get("file_path"), "png")), key=logo_score, reverse=True)
+              logo_paths = list(dict.fromkeys(p["file_path"] for p in logos))
+              preferred = rule.get("logoPath")
+              if valid_path(preferred, "png") and preferred in logo_paths and not rule.get("autoLogo"):
+                  logo_paths.remove(preferred)
+                  logo_paths.insert(0, preferred)
+              if rule.get("requireManualLogo") and preferred not in logo_paths:
+                  return None
+              if not logo_paths:
+                  return None
+              clean = []
+              for p in posters:
+                  w, h = p.get("width") or 0, p.get("height") or 0
+                  if p.get("iso_639_1") is None and valid_path(p.get("file_path"), "(jpg|jpeg|png|webp)") and w >= 600 and h >= 900 and .60 <= w/h <= .75:
+                      clean.append(p)
+              clean.sort(key=lambda p: (min(p["width"], 2000)*min(p["height"], 3000), p.get("vote_average") or 0), reverse=True)
+              poster_paths = list(dict.fromkeys(p["file_path"] for p in clean))
+              return {"logos": logo_paths[:5], "posters": poster_paths[:6], "rule": rule}
+
+          def enrich(entry):
+              kind, row = entry
+              ids = row.get("ids") or {}
+              tmdb_id = ids.get("tmdb")
+              if not tmdb_id and ids.get("imdb"):
+                  found = get(TMDB + "/find/" + ids["imdb"], HEADERS, {"external_source": "imdb_id"}) or {}
+                  matches = found.get("movie_results" if kind == "movie" else "tv_results") or []
+                  tmdb_id = matches[0]["id"] if matches else None
+              if not tmdb_id:
+                  return None
+              art = artwork(kind, int(tmdb_id))
+              if not art:
+                  return None
+              return kind, int(tmdb_id), row.get("title") or row.get("name") or "Untitled", art
+
+          lists = [
+              ("Today's Top 20 Movies", lambda: trakt_rows("movie", slug="today-s-top-20-movies"), 20, False),
+              ("Today's Top 20 TV Shows", lambda: trakt_rows("tv", slug="today-s-top-20-tv-shows"), 20, False),
+              ("Trending Movies & TV Shows", mixed_rows, 30, True),
+              ("Trending Movies", lambda: trakt_rows("movie", chart="trending"), 30, False),
+              ("Trending TV Shows", lambda: trakt_rows("tv", chart="trending"), 30, False),
+              ("Popular Movies", lambda: trakt_rows("movie", chart="popular"), 30, False),
+              ("Popular TV Shows", lambda: trakt_rows("tv", chart="popular"), 30, False),
+          ]
+
+          def links(paths, label):
+              return " · ".join(f"[{label} {i+1}]({CDN}{p})" for i,p in enumerate(paths)) or "None"
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out, ThreadPoolExecutor(max_workers=4) as pool:
+              out.write("# Rex artwork options — all seven lists\n\nRead-only source-order catalog. Rex's Daily Top 20 quality ordering can differ. Poster choices are not face-verified.\n")
+              for name, source, limit, mixed in lists:
+                  out.write(f"\n## {name}\n\n| Title / TMDB ID | Logos | Textless posters |\n|---|---|---|\n")
+                  seen, count, tv_count = set(), 0, 0
+                  candidates = source()
+                  for start in range(0, len(candidates), 8):
+                      for item in pool.map(enrich, candidates[start:start+8]):
+                          if not item:
+                              continue
+                          kind, ident, title, art = item
+                          if (kind, ident) in seen or (mixed and kind == "tv" and tv_count >= 15):
+                              continue
+                          seen.add((kind, ident))
+                          if kind == "tv":
+                              tv_count += 1
+                          title = title.replace("|", " ").replace("\n", " ")
+                          gallery = f"https://www.themoviedb.org/{kind}/{ident}/images/posters"
+                          rule = art["rule"]
+                          layout = "top20" if limit == 20 else "trending"
+                          override = (rule.get("posterPaths") or {}).get(layout) or rule.get("posterPath")
+                          if mixed and kind == "tv" and ident == 244447:
+                              override = "/rnu5OUtv5X865QEmrdqYEmzZiT2.jpg"
+                          pin = f"[Pinned]({CDN}{override}) · " if valid_path(override, "(jpg|jpeg|png|webp)") else ""
+                          out.write(f"| {title} ({kind}:{ident}) | {links(art['logos'], 'Logo')} | {pin}{links(art['posters'], 'Poster')} · [Gallery]({gallery}) |\n")
+                          count += 1
+                          if count >= limit:
+                              break
+                      if count >= limit:
+                          break
+                  out.write(f"\n{count}/{limit} eligible source titles.\n")
+                  out.flush()
+                  print(f"{name}: {count}/{limit}")
+          PY
