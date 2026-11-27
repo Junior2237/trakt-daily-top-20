@@ -26,8 +26,14 @@ jobs:
           TMDB = "https://api.themoviedb.org/3"
           TRAKT = "https://api.trakt.tv"
           CDN = "https://image.tmdb.org/t/p/original"
-          HEADERS = {"Authorization": "Bearer " + os.environ["TMDB_TOKEN"], "Accept": "application/json"}
-          TRAKT_HEADERS = {"trakt-api-version": "2", "trakt-api-key": os.environ["TRAKT_CLIENT_ID"], "Accept": "application/json"}
+          def credential(name):
+              value = os.environ.get(name, "").strip()
+              if not value or any(c.isspace() or ord(c) < 32 or ord(c) >= 127 for c in value):
+                  raise RuntimeError(f"Invalid {name}: expected one nonempty ASCII token without internal whitespace")
+              return value
+
+          HEADERS = {"Authorization": "Bearer " + credential("TMDB_TOKEN"), "Accept": "application/json"}
+          TRAKT_HEADERS = {"trakt-api-version": "2", "trakt-api-key": credential("TRAKT_CLIENT_ID"), "Accept": "application/json"}
           def get(url, headers=None, params=None):
               for attempt in range(4):
                   r = requests.get(url, headers=headers, params=params, timeout=25)
