@@ -2,8 +2,10 @@ name: Today's Top 20 Movies and TV Shows
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "17 */4 * * *"
+  workflow_run:
+    workflows: ["Rex Face-Safe Posters"]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
@@ -14,6 +16,7 @@ concurrency:
 
 jobs:
   synchronize:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -412,6 +415,26 @@ jobs:
               ), reverse=True)
               return list(dict.fromkeys(r["file_path"] for r in records))
 
+          artwork_manifest = None
+          def eligible_textless(config, tmdb_id):
+              global artwork_manifest
+              key = f"{config['tmdb']}:{tmdb_id}"
+              rule = load_logo_rules().get(key) or {}
+              manual = (rule.get("posterPaths") or {}).get("top20") or rule.get("posterPath")
+              if rule.get("strategy") == "fixed" and isinstance(manual,str) and re.fullmatch(r"/[A-Za-z0-9_-]+[.](jpg|jpeg|png|webp)",manual,re.I):
+                  return manual
+              if artwork_manifest is None:
+                  response = request("GET", "https://raw.githubusercontent.com/Junior2237/rex-poster-test/refs/heads/main/face_safe_posters.json", params={"refresh":str(int(time.time()))})
+                  artwork_manifest = check(response,"Verified artwork manifest").json()
+                  if artwork_manifest.get("schemaVersion") != 1 or artwork_manifest.get("algorithm") not in ("yunet-ppocr-v4","yunet-ppocr-v5"):
+                      raise RuntimeError("Invalid verified artwork manifest; existing lists preserved")
+              choice = ((artwork_manifest.get("overrides") or {}).get(key,{}).get("layouts") or {}).get("top20") or {}
+              path = choice.get("posterPath")
+              score = choice.get("after")
+              if isinstance(path,str) and re.fullmatch(r"/[A-Za-z0-9_-]+[.](jpg|jpeg|png|webp)",path,re.I) and choice.get("textCheck")=="clear" and choice.get("textModel")=="ppocrv3-en" and choice.get("faceCheck")=="clear" and isinstance(score,(int,float)) and 0<=score<=.04:
+                  return path
+              return None
+
           def eligible_logos(config, tmdb_id, details):
               media_type = config["tmdb"]
               rule = load_logo_rules().get(f"{media_type}:{tmdb_id}") or {}
@@ -774,6 +797,11 @@ jobs:
 
                       seen_tmdb.add(tmdb_id)
 
+                      approved_poster = eligible_textless(config, tmdb_id)
+                      if not approved_poster:
+                          print(f"EXCLUDED: {title} | No verified textless portrait")
+                          continue
+
                       eligible, reason, details = (
                           validate_availability(
                               config, tmdb_id
@@ -821,7 +849,7 @@ jobs:
                           "period": period,
                           "source_rank": int(entry["rank"]),
                           "logos": logos,
-                          "posters": poster_choices(details),
+                          "posters": list(dict.fromkeys([approved_poster] + poster_choices(details))),
                           "tmdb_id": tmdb_id,
                           "tmdb_type": config["tmdb"]
                       }
@@ -1295,7 +1323,7 @@ jobs:
           # MAIN EXECUTION
           # ==========================================
 
-          print("Starting JustWatch Top 20 v6.7")
+          print("Starting JustWatch Top 20 v6.8 — verified textless artwork required")
 
           print("Primary source: Global Daily")
           print("Fallback 1: Global Weekly")
