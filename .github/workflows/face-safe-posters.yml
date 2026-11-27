@@ -568,3 +568,55 @@ jobs:
           path: face_safe_posters.json
           if-no-files-found: ignore
           retention-days: 7
+
+  review-galleries:
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'artwork-stabilization' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Record original portrait and logo candidates for visual review
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+        run: |
+          python - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          import json, os, time, urllib.request
+          from urllib.error import HTTPError
+
+          def fetch(url, headers=None):
+              request = urllib.request.Request(url, headers=headers or {})
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return json.load(response)
+                  except HTTPError as error:
+                      if error.code != 429 and error.code < 500 or attempt == 3:
+                          raise
+                      time.sleep(2 ** attempt)
+
+          registry = fetch("https://raw.githubusercontent.com/Junior2237/rex-poster-test/artwork-stabilization/face_safe_posters.json")
+          def gallery(key):
+              kind, ident = key.split(":")
+              data = fetch(f"https://api.themoviedb.org/3/{kind}/{ident}/images",
+                           {"Authorization": "Bearer " + os.environ["TMDB_TOKEN"]})
+              posters = [[p["file_path"], p["width"], p["height"], p.get("iso_639_1"), p.get("vote_average", 0)]
+                         for p in data.get("posters", []) if p["width"] >= 600 and p["height"] >= 900
+                         and .60 <= p["width"] / p["height"] <= .75]
+              logos = [[p["file_path"], p["width"], p["height"], p.get("iso_639_1")]
+                       for p in data.get("logos", []) if p.get("iso_639_1") in ("en", None)]
+              return key, {"posters": posters, "logos": logos}
+
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              results = dict(pool.map(gallery, registry["overrides"]))
+          with open("review-galleries.json", "w") as file:
+              json.dump(results, file, separators=(",", ":"))
+          # Per-title compressed metadata makes the review reproducible from job logs.
+          import base64, zlib
+          for key, row in results.items():
+              print("REX_GALLERY", key, base64.b64encode(zlib.compress(json.dumps(row,separators=(",", ":")).encode())).decode())
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rex-review-galleries
+          path: review-galleries.json
+          retention-days: 7
