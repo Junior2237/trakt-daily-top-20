@@ -88,6 +88,30 @@ jobs:
           if not registry or registry.get("schemaVersion") != 1:
               raise RuntimeError("Artwork registry unavailable")
           rules = registry["overrides"]
+          # Read the currently published locks and use its exact SHA for the write.
+          # Preserve selections even if a title temporarily leaves all seven charts.
+          token = credential("PUBLISH_TOKEN")
+          api = "https://api.github.com/repos/Junior2237/rex-poster-test/contents/face_safe_posters.json"
+          headers = {"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
+          current = requests.get(api,headers=headers,params={"ref":"main"},timeout=25)
+          if current.status_code != 200:
+              raise RuntimeError(f"Manifest read failed (HTTP {current.status_code})")
+          current_file = current.json()
+          previous = json.loads(base64.b64decode(current_file["content"]))
+          if previous.get("schemaVersion") != 1:
+              raise RuntimeError("Unrecognized existing manifest schema")
+          def valid_lock(c):
+              return isinstance(c,dict) and c.get("posterPath") not in REJECTED_POSTERS and isinstance(c.get("posterPath"),str) and re.fullmatch(r"/[A-Za-z0-9_-]+[.](jpg|jpeg|png|webp)",c["posterPath"],re.I) and c.get("textCheck")=="clear" and c.get("textModel")=="ppocrv3-en" and c.get("faceCheck")=="clear" and isinstance(c.get("after"),(float,int)) and 0<=c["after"]<=.04
+          locked = {}
+          if previous.get("algorithm") in ("yunet-ppocr-v3","yunet-ppocr-v4"):
+              for key,row in previous.get("overrides",{}).items():
+                  rule=rules.get(key,{})
+                  if rule.get("posterPath") or rule.get("posterPaths") or rule.get("strategy") in ("episodeStill","alternateBackdrop"):
+                      continue
+                  layouts={k:v for k,v in row.get("layouts",{}).items() if k in ("top20","trending") and valid_lock(v)}
+                  if layouts:
+                      locked[key]={"title":row.get("title",""),"layouts":layouts}
+          print(f"Loaded {len(locked)} existing verified artwork locks")
 
           def trakt_rows(kind, slug=None, chart=None):
               plural = "movies" if kind == "movie" else "shows"
@@ -277,12 +301,14 @@ jobs:
                   return max(premium,key=lambda p:(poster_tier(p),p["width"]*p["height"],p.get("vote_average") or 0,p.get("vote_count") or 0))
               return max(records,key=lambda p:(p.get("vote_average") or 0,p["width"]*p["height"]),default=None)
 
-          def face_choices(records,rule):
+          def face_choices(records,rule,existing):
               if rule.get("posterPath") or rule.get("posterPaths") or rule.get("strategy") in ("episodeStill","alternateBackdrop"):
                   return {}, "manual"
               baseline=choose_baseline(records)
+              if len(existing)==len(ZONES):
+                  return dict(existing), "locked"
               if not baseline:
-                  return {}, "no eligible portrait"
+                  return dict(existing), "partial" if existing else "no eligible portrait"
               path=baseline["file_path"]
               minimum=min(1000,baseline["width"])
               unique={}
@@ -303,7 +329,7 @@ jobs:
                   if detection is None:
                       continue
                   risks={layout:max_risk(detection,layout) for layout in ZONES}
-                  safe=[layout for layout in ZONES if risks[layout] is not None and risks[layout]<=.04]
+                  safe=[layout for layout in ZONES if layout not in existing and risks[layout] is not None and risks[layout]<=.04]
                   if not safe and detection[1]:
                       continue
                   if text_check(pp)!="clear":
@@ -320,16 +346,16 @@ jobs:
                           best[layout]=(score,p,risks[layout])
                   # Candidates are resolution ordered; stop once a safe,
                   # screened portrait exists for both layouts.
-                  if len(best)==len(ZONES):
+                  if len(best)+len(existing)==len(ZONES):
                       break
-              chosen={}
+              chosen=dict(existing)
               for layout,(_,p,r) in best.items():
                   before=baseline_risks[layout]
                   chosen[layout]={"baseline":path,"posterPath":p["file_path"],"before":None if before is None else round(before,3),"after":round(r,3),"textCheck":"clear","textModel":"ppocrv3-en","faceCheck":"clear","selection":"confirmed" if p["file_path"]==path else "alternate"}
               # Do not publish a false face-safe assertion for a no-face image.
               # An unresolved title keeps its existing artwork, is reported,
               # and will be reevaluated on later scheduled runs.
-              status="verified" if len(best)==len(ZONES) else "partial" if best else "unresolved"
+              status="verified" if len(chosen)==len(ZONES) else "partial" if chosen else "unresolved"
               return chosen,status
 
           @lru_cache(maxsize=512)
@@ -365,8 +391,26 @@ jobs:
                       clean.append(p)
               clean.sort(key=lambda p: (min(p["width"], 2000)*min(p["height"], 3000), p.get("vote_average") or 0), reverse=True)
               poster_paths = list(dict.fromkeys(p["file_path"] for p in clean))
-              selected,status=face_choices(clean,rule)
-              return {"logos":logo_paths[:5],"posters":poster_paths[:6],"rule":rule,"faces":selected,"status":status}
+              existing=locked.get(f"{kind}:{tmdb_id}",{}).get("layouts",{})
+              selected,status=face_choices(clean,rule,existing)
+              # A language code is not proof of printed text. If no neutral
+              # portrait works, inspect every language's eligible portrait.
+              if status not in ("manual","locked","verified"):
+                  full=get(TMDB+f"/{kind}/{tmdb_id}/images",HEADERS) or {}
+                  extra=[]
+                  for p in full.get("posters") or []:
+                      w,h=p.get("width") or 0,p.get("height") or 0
+                      if valid_path(p.get("file_path"),"(jpg|jpeg|png|webp)") and w>=600 and h>=900 and .60<=w/h<=.75:
+                          extra.append(p)
+                  if extra:
+                      selected,status=face_choices(extra,rule,selected)
+              # No text-screened portrait available: display the standard
+              # titled poster without a second logo; preserve list membership.
+              native=data.get("poster_path")
+              fallback=native if valid_path(native,"(jpg|jpeg|png|webp)") else None
+              if fallback and status not in ("manual","locked","verified"):
+                  text_check(fallback)
+              return {"logos":logo_paths[:5],"posters":poster_paths[:6],"rule":rule,"faces":selected,"status":status,"fallback":fallback}
 
           def enrich(entry):
               kind, row = entry
@@ -396,10 +440,10 @@ jobs:
           def links(paths, label):
               return " · ".join(f"[{label} {i+1}]({CDN}{p})" for i,p in enumerate(paths)) or "None"
 
-          choices = {}
+          choices = dict(locked)
           unresolved = {}
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out, ThreadPoolExecutor(max_workers=4) as pool:
-              out.write("# Rex automatic face-safe posters\n\nFace boxes are compared with conservative logo zones after center-cropping. Every eligible title is evaluated, including the original artwork. Verified selections require a detected face outside the logo area and a clear printed-text screen. No identity recognition is performed.\n")
+              out.write("# Rex automatic face-safe posters\n\nFace boxes are compared with conservative logo zones after center-cropping. Previously verified posters are locked across runs. New candidates must pass face and text checks. Unresolved titles use their native poster without a duplicate title logo.\n")
               for name, source, limit, mixed in lists:
                   out.write(f"\n## {name}\n\n| Title / TMDB ID | Logos | Textless posters |\n|---|---|---|\n")
                   seen, count, tv_count = set(), 0, 0
@@ -419,8 +463,8 @@ jobs:
                           rule = art["rule"]
                           if art["faces"]:
                               choices[f"{kind}:{ident}"] = {"title":title,"layouts":art["faces"]}
-                          if art["status"] not in ("manual","verified"):
-                              unresolved[f"{kind}:{ident}"]={"title":title,"status":art["status"]}
+                          if art["status"] not in ("manual","verified","locked"):
+                              unresolved[f"{kind}:{ident}"]={"title":title,"status":art["status"],"posterPath":art["fallback"],"mode":"native"}
                           layout = "top20" if limit == 20 else "trending"
                           override = (rule.get("posterPaths") or {}).get(layout) or rule.get("posterPath")
                           if mixed and kind == "tv" and ident == 244447:
@@ -441,7 +485,7 @@ jobs:
           # Never overwrite the manually curated artwork registry.
           if any(c.get("textCheck") != "clear" or c.get("textModel") != "ppocrv3-en" or c.get("faceCheck") != "clear" for r in choices.values() for c in r["layouts"].values()):
               raise RuntimeError("Refusing to publish an unchecked replacement")
-          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v3","generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
+          manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v4","generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
           with open("face_safe_posters.json","w",encoding="utf-8") as file:
               json.dump(manifest,file,ensure_ascii=False,indent=2)
               file.write("\n")
@@ -449,18 +493,11 @@ jobs:
           print("Scene-text screening counts:",json.dumps(text_counts))
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as out:
               out.write(f"\n## Mandatory scene-text screening\n\nClear: {text_counts['clear']} · Rejected for text: {text_counts['text']} · Unavailable/unknown: {text_counts['unknown']}\n")
-              out.write("\n## Unresolved artwork (existing poster retained)\n\n")
+              out.write("\n## Unresolved artwork (native titled poster fallback)\n\n")
               for row in unresolved.values():
                   out.write(f"- {row['title']}: {row['status']}\n")
-          token = os.environ.get("PUBLISH_TOKEN","").strip()
-          if not token:
-              raise RuntimeError("Set REX_ARTWORK_PUBLISH_TOKEN with Contents write access to rex-poster-test")
-          api = "https://api.github.com/repos/Junior2237/rex-poster-test/contents/face_safe_posters.json"
-          headers = {"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
-          current = requests.get(api,headers=headers,params={"ref":"main"},timeout=25)
-          if current.status_code != 200:
-              raise RuntimeError(f"Manifest read failed (HTTP {current.status_code}); check publish token access")
-          payload = {"message":"Refresh automatic face-safe poster selections","branch":"main","sha":current.json()["sha"],"content":base64.b64encode((json.dumps(manifest,ensure_ascii=False,indent=2)+"\n").encode()).decode()}
+          # Commit against the SHA read before analysis, never a newer snapshot.
+          payload = {"message":"Refresh automatic face-safe poster selections","branch":"main","sha":current_file["sha"],"content":base64.b64encode((json.dumps(manifest,ensure_ascii=False,indent=2)+"\n").encode()).decode()}
           result = requests.put(api,headers=headers,json=payload,timeout=25)
           if result.status_code not in (200,201):
               raise RuntimeError(f"Manifest publish failed (HTTP {result.status_code}); check REX_ARTWORK_PUBLISH_TOKEN Contents write permission")
