@@ -1,0 +1,61 @@
+name: Targeted poster diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/targeted-poster-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install requests pillow
+      - name: Inspect actual candidate thumbnails
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+        run: |
+          python <<'PY'
+          import os,requests,io,base64
+          from PIL import Image,ImageOps,ImageDraw
+          from concurrent.futures import ThreadPoolExecutor
+          headers={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
+          def get(path,params=None):
+              r=requests.get("https://api.themoviedb.org/3/"+path,headers=headers,params=params,timeout=20)
+              r.raise_for_status()
+              return r.json()
+          search=get("search/tv",{"query":"Pluribus","language":"en-US"})
+          show=next(x for x in search["results"] if x["name"].lower()=="pluribus")
+          titles=[("movie",1597,"Meet the Parents"),("tv",show["id"],"Pluribus")]
+          pinned=["/8P1zuBFVZjbJNP3xM2C91WNPohD.jpg","/t6Qs4qaANlikve2OmO0s3U1w9nv.jpg","/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg"]
+          for kind,ident,title in titles:
+              data=get(f"{kind}/{ident}/images")
+              records=[p for p in data["posters"] if p.get("iso_639_1") is None and p["width"]>=600 and p["height"]>=900 and .60<=p["width"]/p["height"]<=.75]
+              records.sort(key=lambda p:(p["width"]*p["height"],p.get("vote_average") or 0),reverse=True)
+              paths=list(dict.fromkeys((pinned if kind=="movie" else [])+[p["file_path"] for p in records]))[:18]
+              print("TITLE",kind,ident,title,"CANDIDATES",len(records))
+              def load(p):
+                  try:
+                      r=requests.get("https://image.tmdb.org/t/p/w500"+p,timeout=20)
+                      r.raise_for_status()
+                      return ImageOps.fit(Image.open(io.BytesIO(r.content)).convert("RGB"),(140,210))
+                  except Exception:
+                      return Image.new("RGB",(140,210),"gray")
+              for start in range(0,len(paths),6):
+                  batch=paths[start:start+6]
+                  sheet=Image.new("RGB",(420,460),"#111111")
+                  draw=ImageDraw.Draw(sheet)
+                  with ThreadPoolExecutor(max_workers=6) as pool:
+                      for i,(p,im) in enumerate(zip(batch,pool.map(load,batch))):
+                          x=(i%3)*140;y=(i//3)*230
+                          sheet.paste(im,(x,y))
+                          draw.text((x+4,y+212),str(start+i+1),fill="white")
+                          print("CANDIDATE",kind,ident,start+i+1,p)
+                  buf=io.BytesIO()
+                  sheet.save(buf,format="JPEG",quality=80)
+                  print("CONTACT_SHEET",kind,ident,start,base64.b64encode(buf.getvalue()).decode())
+          PY
