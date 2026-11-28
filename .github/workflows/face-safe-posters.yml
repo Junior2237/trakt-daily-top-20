@@ -595,10 +595,13 @@ jobs:
                       time.sleep(2 ** attempt)
 
           registry = fetch("https://raw.githubusercontent.com/Junior2237/rex-poster-test/artwork-stabilization/face_safe_posters.json")
+          token = os.environ["TMDB_TOKEN"].strip()
+          if not token or not token.isascii() or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in token):
+              raise RuntimeError("Invalid TMDB credential format")
           def gallery(key):
               kind, ident = key.split(":")
               data = fetch(f"https://api.themoviedb.org/3/{kind}/{ident}/images",
-                           {"Authorization": "Bearer " + os.environ["TMDB_TOKEN"]})
+                           {"Authorization": "Bearer " + token})
               posters = [[p["file_path"], p["width"], p["height"], p.get("iso_639_1"), p.get("vote_average", 0)]
                          for p in data.get("posters", []) if p["width"] >= 600 and p["height"] >= 900
                          and .60 <= p["width"] / p["height"] <= .75]
