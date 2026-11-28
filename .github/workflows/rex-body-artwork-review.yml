@@ -1,0 +1,263 @@
+name: Rex The Body — Targeted Artwork Review
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rex-body-artwork-review.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install requests opencv-python-headless==4.12.0.88 numpy==2.2.6
+      - name: Export original candidate images and detector evidence
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+        run: |
+          python3 <<'PY'
+          import os, re, requests, time, json, hashlib, threading, tempfile, math, html
+          import cv2, numpy as np
+          from datetime import datetime, timezone
+          from concurrent.futures import ThreadPoolExecutor
+          from functools import lru_cache
+
+          TMDB = "https://api.themoviedb.org/3"
+          TRAKT = "https://api.trakt.tv"
+          CDN = "https://image.tmdb.org/t/p/original"
+          cv2.setNumThreads(1)
+          MODEL_URL = "https://media.githubusercontent.com/media/opencv/opencv_zoo/f12e12798e8314f7c074a6656816c048dcc95b7a/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+          model_bytes = requests.get(MODEL_URL, timeout=45)
+          model_bytes.raise_for_status()
+          if hashlib.sha256(model_bytes.content).hexdigest() != "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4":
+              raise RuntimeError("Unexpected face detector model checksum")
+          model_file = os.path.join(tempfile.gettempdir(), "rex-yunet.onnx")
+          with open(model_file, "wb") as model_output:
+              model_output.write(model_bytes.content)
+          TEXT_MODEL_URL = "https://media.githubusercontent.com/media/opencv/opencv_zoo/b32d27c8f138ffd625efc52e2d82f8b7d54dabc7/models/text_detection_ppocr/text_detection_en_ppocrv3_2023may.onnx"
+          text_model = requests.get(TEXT_MODEL_URL, timeout=60)
+          text_model.raise_for_status()
+          if hashlib.sha256(text_model.content).hexdigest() != "03f550c6b406fda8bf54bd8327815f6c7e2edd98cea02348c93d879254366587":
+              raise RuntimeError("Unexpected scene-text model checksum")
+          text_model_file = os.path.join(tempfile.gettempdir(), "rex-ppocrv3.onnx")
+          with open(text_model_file, "wb") as model_output:
+              model_output.write(text_model.content)
+          local = threading.local()
+          REJECTED_POSTERS = {"/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg"}
+          text_counts = {"clear":0,"text":0,"unknown":0}
+          count_lock = threading.Lock()
+          assessments = {}
+          def credential(name):
+              value = os.environ.get(name, "").strip()
+              if not value or any(c.isspace() or ord(c) < 32 or ord(c) >= 127 for c in value):
+                  raise RuntimeError(f"Invalid {name}: expected one nonempty ASCII token without internal whitespace")
+              return value
+
+          HEADERS = {"Authorization": "Bearer " + credential("TMDB_TOKEN"), "Accept": "application/json"}
+          def get(url, headers=None, params=None):
+              for attempt in range(4):
+                  r = requests.get(url, headers=headers, params=params, timeout=25)
+                  if r.status_code == 404:
+                      return None
+                  if r.status_code == 429 or r.status_code >= 500:
+                      time.sleep(min(15, 2 ** attempt))
+                      continue
+                  r.raise_for_status()
+                  return r.json()
+              raise RuntimeError("API temporarily unavailable")
+
+          registry = get("https://raw.githubusercontent.com/Junior2237/rex-poster-test/eaf30bf215361482b1c47bf45b6c83265e69c743/artwork_overrides.json")
+          if not registry or registry.get("schemaVersion") != 1:
+              raise RuntimeError("Artwork registry unavailable")
+          rules = registry["overrides"]
+          REJECTED_POSTERS.update(p for p in registry.get("rejectedPosterPaths", []) if isinstance(p,str))
+          REJECTED_POSTERS.add("/iXFOL9hCoCHFGACjJSIrY8eLlSY.jpg")
+          def valid_path(path, ext):
+              return isinstance(path, str) and re.fullmatch(r"/[A-Za-z0-9_-]+[.]" + ext, path, re.I)
+
+          @lru_cache(maxsize=2048)
+          def detect(path):
+              try:
+                  response = requests.get("https://image.tmdb.org/t/p/w780" + path, timeout=20)
+                  response.raise_for_status()
+                  image = cv2.imdecode(np.frombuffer(response.content,dtype=np.uint8),cv2.IMREAD_COLOR)
+                  if image is None:
+                      return None
+                  h,w = image.shape[:2]
+                  if not hasattr(local,"detector"):
+                      local.detector = cv2.FaceDetectorYN.create(model_file,"",(w,h),.62,.3,5000)
+                  boxes = []
+                  def scan(frame, ox, oy, fw, fh, max_side, mirror=False):
+                      scale=min(1,max_side/max(frame.shape[:2]))
+                      if scale < 1:
+                          frame=cv2.resize(frame,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+                      ih,iw=frame.shape[:2]
+                      if mirror:
+                          frame=cv2.flip(frame,1)
+                      local.detector.setInputSize((iw,ih))
+                      _,faces=local.detector.detect(frame)
+                      if faces is None:
+                          return
+                      for face in faces:
+                          x,y,bw,bh=map(float,face[:4])
+                          if mirror:
+                              x=iw-x-bw
+                          box=((ox+x/iw*fw)/w,(oy+y/ih*fh)/h,(ox+(x+bw)/iw*fw)/w,(oy+(y+bh)/ih*fh)/h)
+                          area=(box[2]-box[0])*(box[3]-box[1])
+                          if area<.0015:
+                              continue
+                          if any(intersection(box,b)/max(1e-9,min(area,(b[2]-b[0])*(b[3]-b[1])))>.75 for b in boxes):
+                              continue
+                          boxes.append(box)
+                  scan(image,0,0,w,h,960)
+                  scan(image,0,0,w,h,640,True)
+                  # An overlapping lower crop helps detect unusually large or
+                  # partially cropped faces in the title zone (e.g. Pluribus).
+                  y=int(h*.35)
+                  scan(image[y:,:],0,y,w,h-y,960)
+                  return (w/h,boxes)
+              except (requests.RequestException,cv2.error,ValueError):
+                  return None
+
+          def text_regions(image):
+              # Preserve the portrait geometry; pad rather than stretch.
+              # OpenCV Zoo PP-OCRv3 preprocessing, with explicit per-channel normalization.
+              if not hasattr(local, "text_detector"):
+                  detector = cv2.dnn_TextDetectionModel_DB(cv2.dnn.readNet(text_model_file))
+                  detector.setBinaryThreshold(.25)
+                  detector.setPolygonThreshold(.42)
+                  detector.setUnclipRatio(1.6)
+                  detector.setMaxCandidates(300)
+                  detector.setInputParams(1.0, (736,736), (0,0,0))
+                  local.text_detector = detector
+              h,w = image.shape[:2]
+              scale = min(736/w,736/h)
+              nw,nh = max(1,round(w*scale)),max(1,round(h*scale))
+              canvas = np.full((736,736,3),114,dtype=np.uint8)
+              canvas[:nh,:nw] = cv2.resize(image,(nw,nh),interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+              blob = (canvas.astype(np.float32)-np.array([123.675,116.28,103.53],dtype=np.float32))/(255*np.array([.229,.224,.225],dtype=np.float32))
+              polygons, confidences = local.text_detector.detect(blob)
+              result = []
+              for poly, confidence in zip(polygons,confidences):
+                  points = np.asarray(poly,dtype=np.float32).reshape(-1,2)
+                  x,y,bw,bh = cv2.boundingRect(points)
+                  if x >= nw or y >= nh or x+bw <= 0 or y+bh <= 0:
+                      continue
+                  # Reject even a small credible word or title fragment.
+                  if min(bw,bh) >= 5 and bw*bh >= 55:
+                      result.append((float(confidence),x,y,bw,bh))
+              return result
+
+          def text_check_image(image):
+              # Whole image plus overlapping bands, to catch smaller credits and
+              # lettering at either end of the poster. No text recognition needed.
+              if text_regions(image):
+                  return "text"
+              h,w = image.shape[:2]
+              for lo,hi in ((0,.60),(.40,1)):
+                  crop = image[int(h*lo):max(int(h*lo)+1,int(h*hi)),:w]
+                  if text_regions(crop):
+                      return "text"
+              return "clear"
+
+          @lru_cache(maxsize=4096)
+          def text_check(path):
+              if path in REJECTED_POSTERS:
+                  return "text"
+              try:
+                  response = requests.get("https://image.tmdb.org/t/p/w780"+path,timeout=20)
+                  response.raise_for_status()
+                  image = cv2.imdecode(np.frombuffer(response.content,dtype=np.uint8),cv2.IMREAD_COLOR)
+                  status = text_check_image(image) if image is not None else "unknown"
+              except (requests.RequestException,cv2.error,ValueError,TypeError,AttributeError):
+                  status = "unknown"
+              with count_lock:
+                  text_counts[status]+=1
+              return status
+
+          # Actual model inference checks; abort publication if initialization or
+          # basic text detection is broken. No fake clean results on model failure.
+          synthetic = np.full((720,480,3),35,dtype=np.uint8)
+          cv2.putText(synthetic,"MEET THE",(30,560),cv2.FONT_HERSHEY_SIMPLEX,1.65,(255,255,255),4,cv2.LINE_AA)
+          cv2.putText(synthetic,"PARENTS",(30,630),cv2.FONT_HERSHEY_SIMPLEX,1.65,(255,255,255),4,cv2.LINE_AA)
+          if text_check_image(synthetic) != "text":
+              raise RuntimeError("Scene-text detector failed positive self-test")
+          if text_check_image(np.full((720,480,3),35,dtype=np.uint8)) != "clear":
+              raise RuntimeError("Scene-text detector failed negative self-test")
+          # Real rejected example: report the raw model result separately from
+          # the permanent denylist; never accept the known-bad image regardless.
+          try:
+              sample = requests.get("https://image.tmdb.org/t/p/w780/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg",timeout=20)
+              sample.raise_for_status()
+              image = cv2.imdecode(np.frombuffer(sample.content,dtype=np.uint8),cv2.IMREAD_COLOR)
+              print("Known rejected Meet the Parents image, detector:",text_check_image(image) if image is not None else "unknown")
+          except (requests.RequestException,cv2.error,ValueError,TypeError,AttributeError):
+              print("Known rejected Meet the Parents image unavailable; denylist still active")
+          print("Scene-text detector positive and negative self-tests passed")
+
+          def intersection(a, b):
+              return max(0, min(a[2], b[2])-max(a[0], b[0])) * max(0, min(a[3], b[3])-max(a[1], b[1]))
+
+          def risk(detection, ratio, zone):
+              if detection is None:
+                  return None
+              source_ratio, faces = detection
+              # A successful scan with zero faces has zero detected overlap.
+              if not faces:
+                  return 0.0
+              cw, ch = min(1, ratio/source_ratio), min(1, source_ratio/ratio)
+              left, top = (1-cw)/2, (1-ch)/2
+              worst = 0.0
+              for x1,y1,x2,y2 in faces:
+                  box = ((x1-left)/cw, (y1-top)/ch, (x2-left)/cw, (y2-top)/ch)
+                  area = max(1e-9, (box[2]-box[0])*(box[3]-box[1]))
+                  # A face clipped by the card crop is also a poor composition.
+                  clipped = 1-intersection(box, (0,0,1,1))/area
+                  worst = max(worst, intersection(box, zone)/area, clipped)
+              return min(1, worst)
+
+          ZONES = {
+              "top20": [(2/3, (.04,.68,.96,.96)), (5/6, (.04,.68,.96,.96))],
+              "trending": [(4/5, (.04,.73,.96,.97))]
+          }
+
+          def max_risk(detection, layout):
+              values = [risk(detection, ratio, zone) for ratio,zone in ZONES[layout]]
+              return max(values) if all(v is not None for v in values) else None
+
+          # Synthetic geometry checks, without any external image dependency.
+          assert risk((2/3,[(.2,.2,.4,.4)]),2/3,(.04,.68,.96,.96)) == 0
+          assert risk((2/3,[(.2,.75,.4,.9)]),2/3,(.04,.68,.96,.96)) > .99
+          assert risk((2/3,[]),2/3,(.04,.68,.96,.96)) == 0
+          assert risk(None,2/3,(.04,.68,.96,.96)) is None
+
+
+          import pathlib
+          out=pathlib.Path("body-artwork");out.mkdir()
+          gallery=get(TMDB+"/tv/291507/images",HEADERS)
+          candidates=[p for p in gallery.get("posters",[]) if p.get("iso_639_1") is None and valid_path(p.get("file_path"),"(jpg|jpeg|png|webp)") and p.get("width",0)>=600 and p.get("height",0)>=900]
+          candidates.sort(key=lambda p:(p["file_path"]!="/hPwRc6XyyWB50CFF7UPEWnaEVms.jpg",-p["width"]*p["height"]))
+          report=[]
+          for i,p in enumerate(candidates):
+              path=p["file_path"]
+              r=requests.get("https://image.tmdb.org/t/p/w780"+path,timeout=30);r.raise_for_status()
+              img=cv2.imdecode(np.frombuffer(r.content,dtype=np.uint8),cv2.IMREAD_COLOR)
+              if img is None:raise RuntimeError("Image decode failed")
+              name=f"{i:02d}"
+              cv2.imwrite(str(out/(name+".jpg")),img)
+              status=text_check_image(img)
+              risks={layout:max_risk(detect(path),layout) for layout in ZONES}
+              row={"file":name+".jpg","path":path,"width":p["width"],"height":p["height"],"textDetector":status,"faceRisks":risks}
+              report.append(row);print("CANDIDATE "+json.dumps(row),flush=True)
+          (out/"report.json").write_text(json.dumps(report,indent=2))
+          print(f"Exported {len(report)} language-neutral candidate images")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rex-body-artwork-evidence
+          path: body-artwork
+          if-no-files-found: error
