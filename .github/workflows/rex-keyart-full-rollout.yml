@@ -1,0 +1,846 @@
+name: Rex Full Catalog Key Art Upgrade
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/rex-keyart-full-rollout.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rex-keyart-full-rollout
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        offset: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160]
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install comparison dependencies
+        run: python -m pip install requests opencv-python-headless==4.12.0.88 numpy==2.2.6
+      - name: Compare posters without changing approvals
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          AUDIT_OFFSET: ${{ matrix.offset }}
+          AUDIT_LIMIT: "10"
+        run: |
+          python3 <<'PY'
+          import os, re, requests, time, json, hashlib, threading, tempfile, math, html
+          import cv2, numpy as np
+          from datetime import datetime, timezone
+          from concurrent.futures import ThreadPoolExecutor
+          from functools import lru_cache
+
+          TMDB = "https://api.themoviedb.org/3"
+          TRAKT = "https://api.trakt.tv"
+          CDN = "https://image.tmdb.org/t/p/original"
+          cv2.setNumThreads(1)
+          MODEL_URL = "https://media.githubusercontent.com/media/opencv/opencv_zoo/f12e12798e8314f7c074a6656816c048dcc95b7a/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+          model_bytes = requests.get(MODEL_URL, timeout=45)
+          model_bytes.raise_for_status()
+          if hashlib.sha256(model_bytes.content).hexdigest() != "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4":
+              raise RuntimeError("Unexpected face detector model checksum")
+          model_file = os.path.join(tempfile.gettempdir(), "rex-yunet.onnx")
+          with open(model_file, "wb") as model_output:
+              model_output.write(model_bytes.content)
+          TEXT_MODEL_URL = "https://media.githubusercontent.com/media/opencv/opencv_zoo/b32d27c8f138ffd625efc52e2d82f8b7d54dabc7/models/text_detection_ppocr/text_detection_en_ppocrv3_2023may.onnx"
+          text_model = requests.get(TEXT_MODEL_URL, timeout=60)
+          text_model.raise_for_status()
+          if hashlib.sha256(text_model.content).hexdigest() != "03f550c6b406fda8bf54bd8327815f6c7e2edd98cea02348c93d879254366587":
+              raise RuntimeError("Unexpected scene-text model checksum")
+          text_model_file = os.path.join(tempfile.gettempdir(), "rex-ppocrv3.onnx")
+          with open(text_model_file, "wb") as model_output:
+              model_output.write(text_model.content)
+          local = threading.local()
+          REJECTED_POSTERS = {"/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg"}
+          text_counts = {"clear":0,"text":0,"unknown":0}
+          count_lock = threading.Lock()
+          assessments = {}
+          def credential(name):
+              value = os.environ.get(name, "").strip()
+              if not value or any(c.isspace() or ord(c) < 32 or ord(c) >= 127 for c in value):
+                  raise RuntimeError(f"Invalid {name}: expected one nonempty ASCII token without internal whitespace")
+              return value
+
+          HEADERS = {"Authorization": "Bearer " + credential("TMDB_TOKEN"), "Accept": "application/json"}
+          def get(url, headers=None, params=None):
+              for attempt in range(4):
+                  r = requests.get(url, headers=headers, params=params, timeout=25)
+                  if r.status_code == 404:
+                      return None
+                  if r.status_code == 429 or r.status_code >= 500:
+                      time.sleep(min(15, 2 ** attempt))
+                      continue
+                  r.raise_for_status()
+                  return r.json()
+              raise RuntimeError("API temporarily unavailable")
+
+          registry = get("https://raw.githubusercontent.com/Junior2237/rex-poster-test/31e32b0859f5d336b70662edc4e669bee1fc78be/artwork_overrides.json")
+          if not registry or registry.get("schemaVersion") != 1:
+              raise RuntimeError("Artwork registry unavailable")
+          rules = registry["overrides"]
+          REJECTED_POSTERS.update(p for p in registry.get("rejectedPosterPaths", []) if isinstance(p,str))
+          REJECTED_POSTERS.add("/iXFOL9hCoCHFGACjJSIrY8eLlSY.jpg")
+          def valid_path(path, ext):
+              return isinstance(path, str) and re.fullmatch(r"/[A-Za-z0-9_-]+[.]" + ext, path, re.I)
+
+          @lru_cache(maxsize=2048)
+          def detect(path):
+              try:
+                  response = requests.get("https://image.tmdb.org/t/p/w780" + path, timeout=20)
+                  response.raise_for_status()
+                  image = cv2.imdecode(np.frombuffer(response.content,dtype=np.uint8),cv2.IMREAD_COLOR)
+                  if image is None:
+                      return None
+                  h,w = image.shape[:2]
+                  if not hasattr(local,"detector"):
+                      local.detector = cv2.FaceDetectorYN.create(model_file,"",(w,h),.62,.3,5000)
+                  boxes = []
+                  def scan(frame, ox, oy, fw, fh, max_side, mirror=False):
+                      scale=min(1,max_side/max(frame.shape[:2]))
+                      if scale < 1:
+                          frame=cv2.resize(frame,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+                      ih,iw=frame.shape[:2]
+                      if mirror:
+                          frame=cv2.flip(frame,1)
+                      local.detector.setInputSize((iw,ih))
+                      _,faces=local.detector.detect(frame)
+                      if faces is None:
+                          return
+                      for face in faces:
+                          x,y,bw,bh=map(float,face[:4])
+                          if mirror:
+                              x=iw-x-bw
+                          box=((ox+x/iw*fw)/w,(oy+y/ih*fh)/h,(ox+(x+bw)/iw*fw)/w,(oy+(y+bh)/ih*fh)/h)
+                          area=(box[2]-box[0])*(box[3]-box[1])
+                          if area<.0015:
+                              continue
+                          if any(intersection(box,b)/max(1e-9,min(area,(b[2]-b[0])*(b[3]-b[1])))>.75 for b in boxes):
+                              continue
+                          boxes.append(box)
+                  scan(image,0,0,w,h,960)
+                  scan(image,0,0,w,h,640,True)
+                  # An overlapping lower crop helps detect unusually large or
+                  # partially cropped faces in the title zone (e.g. Pluribus).
+                  y=int(h*.35)
+                  scan(image[y:,:],0,y,w,h-y,960)
+                  return (w/h,boxes)
+              except (requests.RequestException,cv2.error,ValueError):
+                  return None
+
+          def text_regions(image):
+              # Preserve the portrait geometry; pad rather than stretch.
+              # OpenCV Zoo PP-OCRv3 preprocessing, with explicit per-channel normalization.
+              if not hasattr(local, "text_detector"):
+                  detector = cv2.dnn_TextDetectionModel_DB(cv2.dnn.readNet(text_model_file))
+                  detector.setBinaryThreshold(.25)
+                  detector.setPolygonThreshold(.42)
+                  detector.setUnclipRatio(1.6)
+                  detector.setMaxCandidates(300)
+                  detector.setInputParams(1.0, (736,736), (0,0,0))
+                  local.text_detector = detector
+              h,w = image.shape[:2]
+              scale = min(736/w,736/h)
+              nw,nh = max(1,round(w*scale)),max(1,round(h*scale))
+              canvas = np.full((736,736,3),114,dtype=np.uint8)
+              canvas[:nh,:nw] = cv2.resize(image,(nw,nh),interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+              blob = (canvas.astype(np.float32)-np.array([123.675,116.28,103.53],dtype=np.float32))/(255*np.array([.229,.224,.225],dtype=np.float32))
+              polygons, confidences = local.text_detector.detect(blob)
+              result = []
+              for poly, confidence in zip(polygons,confidences):
+                  points = np.asarray(poly,dtype=np.float32).reshape(-1,2)
+                  x,y,bw,bh = cv2.boundingRect(points)
+                  if x >= nw or y >= nh or x+bw <= 0 or y+bh <= 0:
+                      continue
+                  # Reject even a small credible word or title fragment.
+                  if min(bw,bh) >= 5 and bw*bh >= 55:
+                      result.append((float(confidence),x,y,bw,bh))
+              return result
+
+          def text_check_image(image):
+              # Whole image plus overlapping bands, to catch smaller credits and
+              # lettering at either end of the poster. No text recognition needed.
+              if text_regions(image):
+                  return "text"
+              h,w = image.shape[:2]
+              for lo,hi in ((0,.60),(.40,1)):
+                  crop = image[int(h*lo):max(int(h*lo)+1,int(h*hi)),:w]
+                  if text_regions(crop):
+                      return "text"
+              return "clear"
+
+          @lru_cache(maxsize=4096)
+          def text_check(path):
+              if path in REJECTED_POSTERS:
+                  return "text"
+              try:
+                  response = requests.get("https://image.tmdb.org/t/p/w780"+path,timeout=20)
+                  response.raise_for_status()
+                  image = cv2.imdecode(np.frombuffer(response.content,dtype=np.uint8),cv2.IMREAD_COLOR)
+                  status = text_check_image(image) if image is not None else "unknown"
+              except (requests.RequestException,cv2.error,ValueError,TypeError,AttributeError):
+                  status = "unknown"
+              with count_lock:
+                  text_counts[status]+=1
+              return status
+
+          # Actual model inference checks; abort publication if initialization or
+          # basic text detection is broken. No fake clean results on model failure.
+          synthetic = np.full((720,480,3),35,dtype=np.uint8)
+          cv2.putText(synthetic,"MEET THE",(30,560),cv2.FONT_HERSHEY_SIMPLEX,1.65,(255,255,255),4,cv2.LINE_AA)
+          cv2.putText(synthetic,"PARENTS",(30,630),cv2.FONT_HERSHEY_SIMPLEX,1.65,(255,255,255),4,cv2.LINE_AA)
+          if text_check_image(synthetic) != "text":
+              raise RuntimeError("Scene-text detector failed positive self-test")
+          if text_check_image(np.full((720,480,3),35,dtype=np.uint8)) != "clear":
+              raise RuntimeError("Scene-text detector failed negative self-test")
+          # Real rejected example: report the raw model result separately from
+          # the permanent denylist; never accept the known-bad image regardless.
+          try:
+              sample = requests.get("https://image.tmdb.org/t/p/w780/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg",timeout=20)
+              sample.raise_for_status()
+              image = cv2.imdecode(np.frombuffer(sample.content,dtype=np.uint8),cv2.IMREAD_COLOR)
+              print("Known rejected Meet the Parents image, detector:",text_check_image(image) if image is not None else "unknown")
+          except (requests.RequestException,cv2.error,ValueError,TypeError,AttributeError):
+              print("Known rejected Meet the Parents image unavailable; denylist still active")
+          print("Scene-text detector positive and negative self-tests passed")
+
+          def intersection(a, b):
+              return max(0, min(a[2], b[2])-max(a[0], b[0])) * max(0, min(a[3], b[3])-max(a[1], b[1]))
+
+          def risk(detection, ratio, zone):
+              if detection is None:
+                  return None
+              source_ratio, faces = detection
+              # A successful scan with zero faces has zero detected overlap.
+              if not faces:
+                  return 0.0
+              cw, ch = min(1, ratio/source_ratio), min(1, source_ratio/ratio)
+              left, top = (1-cw)/2, (1-ch)/2
+              worst = 0.0
+              for x1,y1,x2,y2 in faces:
+                  box = ((x1-left)/cw, (y1-top)/ch, (x2-left)/cw, (y2-top)/ch)
+                  area = max(1e-9, (box[2]-box[0])*(box[3]-box[1]))
+                  # A face clipped by the card crop is also a poor composition.
+                  clipped = 1-intersection(box, (0,0,1,1))/area
+                  worst = max(worst, intersection(box, zone)/area, clipped)
+              return min(1, worst)
+
+          ZONES = {
+              "top20": [(2/3, (.04,.68,.96,.96)), (5/6, (.04,.68,.96,.96))],
+              "trending": [(4/5, (.04,.73,.96,.97))]
+          }
+
+          def max_risk(detection, layout):
+              values = [risk(detection, ratio, zone) for ratio,zone in ZONES[layout]]
+              return max(values) if all(v is not None for v in values) else None
+
+          # Synthetic geometry checks, without any external image dependency.
+          assert risk((2/3,[(.2,.2,.4,.4)]),2/3,(.04,.68,.96,.96)) == 0
+          assert risk((2/3,[(.2,.75,.4,.9)]),2/3,(.04,.68,.96,.96)) > .99
+          assert risk((2/3,[]),2/3,(.04,.68,.96,.96)) == 0
+          assert risk(None,2/3,(.04,.68,.96,.96)) is None
+
+          def display_detail(gray):
+              if gray is None or gray.ndim!=2 or min(gray.shape)<100:
+                  return None
+              h,w=gray.shape
+              # Match the center crop of the 4:5 oversized card. Compute
+              # at the common delivered scale, never upscale a smaller image.
+              ch=min(h,round(w/.8))
+              y=(h-ch)//2
+              gray=gray[y:y+ch,:]
+              scale=min(1,780/w)
+              if scale<1:
+                  gray=cv2.resize(gray,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+              # Light prefilter suppresses JPEG noise and isolated grain.
+              g=cv2.GaussianBlur(gray,(3,3),.65).astype(np.float32)/255
+              b=cv2.GaussianBlur(g,(0,0),1.8)
+              def energy(a):
+                  x=cv2.Sobel(a,cv2.CV_32F,1,0,ksize=3)/8
+                  y=cv2.Sobel(a,cv2.CV_32F,0,1,ksize=3)/8
+                  return np.sqrt(x*x+y*y)
+              e=energy(g)
+              eb=energy(b)
+              threshold=max(.018,float(np.percentile(e,80)))
+              mask=e>=threshold
+              if int(mask.sum())<max(100,int(e.size*.002)):
+                  return None
+              # Ratio measures edge definition independently of raw contrast;
+              # avoid a saturated 0..1 sharpness score.
+              acuity=float(np.median(e[mask]/np.maximum(eb[mask],.008)))
+              strength=float(np.percentile(e[mask],60))
+              return {"score":round(acuity,5),"edgeStrength":round(strength,5),"width":int(w),"height":int(h)}
+
+          @lru_cache(maxsize=512)
+          def rendered_detail(path):
+              try:
+                  r=requests.get("https://image.tmdb.org/t/p/w780"+path,timeout=15)
+                  r.raise_for_status()
+                  gray=cv2.imdecode(np.frombuffer(r.content,dtype=np.uint8),cv2.IMREAD_GRAYSCALE)
+                  return display_detail(gray)
+              except (requests.RequestException,cv2.error,ValueError,TypeError):
+                  return None
+
+          # Read production ONLY. No write token or API mutation is present.
+          production=get("https://raw.githubusercontent.com/Junior2237/rex-poster-test/31e32b0859f5d336b70662edc4e669bee1fc78be/face_safe_posters.json")
+          if not production or production.get("schemaVersion")!=1 or not production.get("overrides"):
+              raise RuntimeError("Production catalog unavailable")
+          catalog=production["overrides"]
+          target_ids=sorted(catalog,key=lambda k:(k not in ("movie:1170608","tv:291507","movie:1281331"),k))
+          catalog={k:catalog[k] for k in target_ids if k in catalog}
+          if len(catalog)!=len(target_ids):raise RuntimeError("Target missing from frozen catalog")
+          snapshot=hashlib.sha256(json.dumps(catalog,sort_keys=True).encode()).hexdigest()
+          WEIGHTS={"similarity":.75,"popularity":.05,"quality":.18,"portrait":.02}
+          POLICY={"minimumSimilarity":.50,"minimumSimilarityGain":.05,"minimumWidth":1000,"minimumHeight":1500,"preferredWidth":2000,"preferredHeight":3000,"minimumDetail":.8,"minimumEdgeStrength":.012,"qualityFallbackMinimumSimilarity":.40,"qualityFallbackResolutionGain":1.5,"maxFaceOverlap":.04}
+          PRODUCTION_REF="31e32b0859f5d336b70662edc4e669bee1fc78be"
+          CDN="https://image.tmdb.org/t/p/"
+          @lru_cache(maxsize=128)
+          def small_image(path):
+              if not valid_path(path,"(jpg|jpeg|png|webp)"):
+                  return None
+              try:
+                  r=requests.get(CDN+"w342"+path,timeout=15)
+                  r.raise_for_status()
+                  return cv2.imdecode(np.frombuffer(r.content,dtype=np.uint8),cv2.IMREAD_COLOR)
+              except (requests.RequestException,cv2.error,ValueError):
+                  return None
+          
+          def normalized(img):
+              if img is None:return None
+              # Match upper/central artwork; title typography is often in the lower area.
+              return cv2.resize(img[:max(1,int(img.shape[0]*.76)),:],(240,270),interpolation=cv2.INTER_AREA)
+          
+          def legacy_similarity(a,b):
+              a,b=normalized(a),normalized(b)
+              if a is None or b is None:return None
+              # Blurred spatial color similarity plus geometrically consistent local
+              # feature matches. Neither detector selects or counts faces.
+              x=cv2.resize(cv2.GaussianBlur(a,(15,15),4),(12,14)).astype(np.float32)/255
+              y=cv2.resize(cv2.GaussianBlur(b,(15,15),4),(12,14)).astype(np.float32)/255
+              spatial=max(0,1-float(np.mean(np.abs(x-y)))*2.5)
+              orb=cv2.ORB_create(nfeatures=750)
+              ka,da=orb.detectAndCompute(cv2.cvtColor(a,cv2.COLOR_BGR2GRAY),None)
+              kb,db=orb.detectAndCompute(cv2.cvtColor(b,cv2.COLOR_BGR2GRAY),None)
+              feature=0
+              if da is not None and db is not None and len(da)>=8 and len(db)>=8:
+                  matches=cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(da,db,k=2)
+                  good=[m[0] for m in matches if len(m)==2 and m[0].distance<.75*m[1].distance]
+                  if len(good)>=8:
+                      pts1=np.float32([ka[m.queryIdx].pt for m in good])
+                      pts2=np.float32([kb[m.trainIdx].pt for m in good])
+                      _,mask=cv2.estimateAffinePartial2D(pts1,pts2,method=cv2.RANSAC,ransacReprojThreshold=4)
+                      if mask is not None:
+                          n=int(mask.sum())
+                          feature=min(1,n/45)*min(1,n/max(1,len(good))*1.5)
+              # Spatial similarity alone is weak evidence, capped at 0.45.
+              return round(.45*spatial+.55*feature,4)
+          
+          def keyart_similarity(a,b):
+              if a is None or b is None:return None
+              legacy=legacy_similarity(a,b)
+              # SIFT matches allow the title region to differ and accommodate
+              # recrops and modest framing changes. Require spatially distributed
+              # geometric matches, not color resemblance alone.
+              a=cv2.resize(a,(342,513),interpolation=cv2.INTER_AREA)
+              b=cv2.resize(b,(342,513),interpolation=cv2.INTER_AREA)
+              sift=cv2.SIFT_create(nfeatures=1000)
+              ka,da=sift.detectAndCompute(cv2.cvtColor(a,cv2.COLOR_BGR2GRAY),None)
+              kb,db=sift.detectAndCompute(cv2.cvtColor(b,cv2.COLOR_BGR2GRAY),None)
+              enhanced=0
+              if da is not None and db is not None and len(da)>=12 and len(db)>=12:
+                  pairs=cv2.BFMatcher(cv2.NORM_L2).knnMatch(da,db,k=2)
+                  good=[m[0] for m in pairs if len(m)==2 and m[0].distance<.72*m[1].distance]
+                  if len(good)>=12:
+                      x=np.float32([ka[m.queryIdx].pt for m in good])
+                      y=np.float32([kb[m.trainIdx].pt for m in good])
+                      affine,mask=cv2.estimateAffinePartial2D(x,y,method=cv2.RANSAC,ransacReprojThreshold=4)
+                      if affine is not None and mask is not None:
+                          keep=mask.ravel().astype(bool)
+                          n=int(keep.sum())
+                          if n>=12:
+                              hull=cv2.convexHull(x[keep])
+                              coverage=cv2.contourArea(hull)/(342*513)
+                              if coverage>=.06:
+                                  scale=float(np.hypot(affine[0,0],affine[1,0]))
+                                  if .65<=scale<=1.55:
+                                      warp=cv2.warpAffine(a,affine,(342,513))
+                                      valid=cv2.warpAffine(np.ones(a.shape[:2],np.uint8),affine,(342,513))>0
+                                      diff=np.mean(np.abs(cv2.GaussianBlur(warp,(11,11),3).astype(np.float32)-cv2.GaussianBlur(b,(11,11),3).astype(np.float32)),axis=2)/255
+                                      # Robust trimmed error ignores the region occupied by removed titles.
+                                      values=np.sort(diff[valid])
+                                      appearance=max(0,1-2.2*float(values[:max(1,int(len(values)*.75))].mean())) if len(values)>100 else 0
+                                      evidence=min(1,n/45)*min(1,n/len(good)*1.5)*min(1,coverage/.18)
+                                      enhanced=.65*evidence+.35*appearance
+              return round(max(legacy,enhanced),4)
+
+          def votes_score(p,max_votes):
+              v=max(0,int(p.get("vote_count") or 0))
+              rating=min(10,max(0,float(p.get("vote_average") or 0)))
+              adjusted=(v*rating+5*5)/(v+5)
+              volume=math.log1p(v)/math.log1p(max(1,max_votes))
+              return round(.75*volume+.25*adjusted/10,4)
+          
+          def quality_score(p,detail):
+              w,h=p["width"],p["height"]
+              # A 1800x2700 poster can beat a less recognizable 2000x3000.
+              size=min(1,math.sqrt(w*h/(2000*3000)))
+              sharpness=min(1,detail["score"]/3.5) if detail else .5
+              return round(.85*size+.15*sharpness,4)
+          
+          def portrait_score(p):
+              return round(max(0,1-abs(p["width"]/p["height"]-2/3)/.12),4)
+          
+          def combined(scores):
+              if any(scores[k] is None for k in WEIGHTS):return None
+              return round(100*sum(WEIGHTS[k]*scores[k] for k in WEIGHTS),2)
+          
+          # Deterministic tests independent of TMDB availability.
+          assert votes_score({"vote_count":100,"vote_average":8},100)>votes_score({"vote_count":1,"vote_average":10},100)
+          assert quality_score({"width":2000,"height":3000},None)>quality_score({"width":1000,"height":1500},None)
+          assert combined({"similarity":1,"popularity":1,"quality":1,"portrait":1})==100
+          assert combined({"similarity":None,"popularity":1,"quality":1,"portrait":1}) is None
+          rng=np.random.default_rng(5)
+          test=rng.integers(0,256,(510,342,3),dtype=np.uint8)
+          assert keyart_similarity(test,test)>keyart_similarity(test,np.zeros_like(test))
+          print("Staging ranking and image similarity tests passed")
+          
+          def upgrade_reason(old,c,layout):
+              if not old or layout not in old.get("safeLayouts",{}) or layout not in c.get("safeLayouts",{}):return None
+              if c.get("textCheck")!="clear" or c.get("textModel")!="ppocrv3-en" or c.get("faceCheck")!="clear" or c["safeLayouts"][layout]>.04:return None
+              if c["path"]==old["path"]:return None
+              if c["width"]<POLICY["minimumWidth"] or c["height"]<POLICY["minimumHeight"]:return None
+              detail=c.get("displayDetail")
+              if not detail or detail["width"]<780 or detail["score"]<POLICY["minimumDetail"] or detail["edgeStrength"]<POLICY["minimumEdgeStrength"]:return None
+              before,after=old["components"]["similarity"],c["components"]["similarity"]
+              # A clear recognizable match can win without matching the old
+              # poster's edge contrast; grain and design style are not quality.
+              # Prefer original 2000x3000, but accept >=1200x1800 for a clear
+              # key-art improvement, without any drastic resolution downgrade.
+              minw=max(1200,min(2000,old["width"])*.60)
+              minh=max(1800,min(3000,old["height"])*.60)
+              if after>=POLICY["minimumSimilarity"] and after-before>=POLICY["minimumSimilarityGain"] and c["width"]>=minw and c["height"]>=minh:
+                  return "key_art_improvement"
+              # A very weak existing match must not prevent a large, high-
+              # resolution improvement. This is a comparative fallback, not
+              # a claim of exact key art. Never lower the artwork resolution.
+              if before<.20 and after>=.40 and after-before>=.30 and c["width"]>=max(1800,min(2000,old["width"])) and c["height"]>=max(2700,min(3000,old["height"])):
+                  return "weak_match_recovery"
+              # Low-resolution locks may be replaced by a much larger source
+              # only if the new poster is still recognizably similar.
+              if old["width"]<1000 and after>=max(POLICY["qualityFallbackMinimumSimilarity"],before-.02) and c["width"]>=old["width"]*1.5 and c["height"]>=old["height"]*1.5:
+                  return "low_resolution_recovery"
+              return None
+
+          def upgrade_tests():
+              base={"path":"/old.jpg","width":2000,"height":3000,"score":45,"components":{"similarity":.30},"safeLayouts":{"top20":0},"textCheck":"clear","textModel":"ppocrv3-en","faceCheck":"clear","displayDetail":{"width":780,"score":3.2,"edgeStrength":.08}}
+              c={**base,"path":"/new.jpg","score":70,"components":{"similarity":.90},"displayDetail":{"width":780,"score":1.5,"edgeStrength":.035}}
+              assert upgrade_reason(base,c,"top20")=="key_art_improvement"
+              assert not upgrade_reason(base,{**c,"components":{"similarity":.29}},"top20")
+              assert not upgrade_reason(base,{**c,"width":900,"height":1350},"top20")
+              assert not upgrade_reason(base,{**c,"textCheck":"text"},"top20")
+              assert not upgrade_reason(base,{**c,"safeLayouts":{"top20":.1}},"top20")
+              assert not upgrade_reason(base,{**c,"displayDetail":None},"top20")
+              assert not upgrade_reason(base,{**c,"displayDetail":{"width":780,"score":.4,"edgeStrength":.01}},"top20")
+              low={**base,"width":618,"height":927,"components":{"similarity":.42}}
+              assert upgrade_reason(low,{**c,"width":1100,"height":1650,"components":{"similarity":.43}},"top20")=="low_resolution_recovery"
+              assert not upgrade_reason(low,{**c,"width":1100,"height":1650,"components":{"similarity":.20}},"top20")
+              social={**base,"components":{"similarity":.7807}}
+              assert upgrade_reason(social,{**c,"components":{"similarity":.8416}},"top20")=="key_art_improvement"
+              weak={**base,"components":{"similarity":0.0}}
+              assert upgrade_reason(weak,{**c,"components":{"similarity":.409}},"top20")=="weak_match_recovery"
+              assert not upgrade_reason(weak,{**c,"components":{"similarity":.409},"width":1200,"height":1800},"top20")
+              assert not upgrade_reason(weak,{**c,"components":{"similarity":.39}},"top20")
+              print("13 key-art priority policy tests passed")
+          upgrade_tests()
+
+          def compare(entry):
+              key,row=entry
+              kind,ident=key.split(":")
+              details=get(TMDB+f"/{kind}/{ident}",HEADERS,{"language":"en-US"})
+              full=get(TMDB+f"/{kind}/{ident}/images",HEADERS)
+              if not details or not full:return {"key":key,"title":row["title"],"status":"gallery_unavailable","layouts":{}}
+              ref=details.get("poster_path")
+              reference=small_image(ref)
+              if reference is None:return {"key":key,"title":row["title"],"status":"reference_unavailable","layouts":{}}
+              allposters={}
+              for p in full.get("posters",[]):
+                  w,h=p.get("width") or 0,p.get("height") or 0
+                  if valid_path(p.get("file_path"),"(jpg|jpeg|png|webp)") and h and w>=600 and h>=900 and .60<=w/h<=.75 and p["file_path"] not in REJECTED_POSTERS:
+                      allposters[p["file_path"]]=p
+              max_votes=max([int(p.get("vote_count") or 0) for p in allposters.values()]+[1])
+              def cheap(p):
+                  sim=keyart_similarity(reference,small_image(p["file_path"]))
+                  if sim is None:return None
+                  scores={"similarity":sim,"popularity":votes_score(p,max_votes),"quality":quality_score(p,None),"portrait":portrait_score(p)}
+                  return {"path":p["file_path"],"width":p["width"],"height":p["height"],"votes":int(p.get("vote_count") or 0),"rating":p.get("vote_average"),"language":p.get("iso_639_1"),"components":scores,"score":combined(scores)}
+              # Exhaustive gallery search across eligible portrait dimensions, including all language labels.
+              shortlist=allposters
+              locked_paths={c["posterPath"] for c in row["layouts"].values()}
+              measured=[x for p in shortlist.values() if (x:=cheap(p)) is not None]
+              measured.sort(key=lambda x:(x["score"],x["path"]),reverse=True)
+              verified=[]
+              rejected=[]
+              counts={"below_similarity":0,"text":0,"text_unknown":0,"face_or_crop":0,"face_unknown":0,"verified":0}
+              for c in measured:
+                  pp=c["path"]
+                  # No early similarity filter: inspect the entire eligible gallery,
+                  # including neutral and language-tagged posters, so failure stages
+                  # are distinguishable rather than silently dropping candidates.
+                  status=text_check(pp)
+                  if status!="clear":
+                      reason="text" if status=="text" else "text_unknown"
+                      counts[reason]+=1
+                      rejected.append({**c,"rejection":reason})
+                      continue
+                  detection=detect(pp)
+                  risks={l:max_risk(detection,l) for l in ZONES}
+                  safe={l:round(v,4) for l,v in risks.items() if v is not None and v<=.04}
+                  if not safe:
+                      reason="face_unknown" if detection is None else "face_or_crop"
+                      counts[reason]+=1
+                      rejected.append({**c,"rejection":reason,"layoutRisks":risks})
+                      continue
+                  counts["verified"]+=1
+                  detail=rendered_detail(pp)
+                  c["components"]["quality"]=quality_score(allposters[pp],detail)
+                  c.update(score=combined(c["components"]),safeLayouts=safe,textCheck="clear",textModel="ppocrv3-en",faceCheck="clear",displayDetail=detail)
+                  verified.append(c)
+              verified.sort(key=lambda x:(x["score"],x["path"]),reverse=True)
+              layouts={}
+              for layout,current in row["layouts"].items():
+                  path=current["posterPath"]
+                  old=next((c for c in verified if c["path"]==path),None)
+                  if old is None:old=next((c for c in measured if c["path"]==path),None)
+                  alternatives=[c for c in verified if layout in c["safeLayouts"] and c["path"]!=path]
+                  # Never recommend a lower-resolution alternative below 1200x1800
+                  # unless the current artwork is even smaller. Never remove the current lock.
+                  floor_w=min(1200,old["width"]) if old else 1200
+                  floor_h=min(1800,old["height"]) if old else 1800
+                  alternatives=[c for c in alternatives if c["width"]>=floor_w and c["height"]>=floor_h]
+                  better=[{**c,"upgradeReason":reason} for c in alternatives if (reason:=upgrade_reason(old,c,layout))]
+                  better.sort(key=lambda c:(c["components"]["similarity"],c["components"]["quality"],c["components"]["popularity"],c["path"]),reverse=True)
+                  layouts[layout]={"current":old or {"path":path,"score":None},"recommended":better[0] if better else None,"alternatives":alternatives[:8],"decision":"review_replacement" if better else "retain_current","strongMatchBlockedByQuality":[c for c in alternatives if c["components"]["similarity"]>=.8 and not upgrade_reason(old,c,layout)][:5]}
+              return {"key":key,"title":row["title"],"status":"compared","unavailableImages":len(shortlist)-len(measured),"reference":ref,"referenceType":"TMDB default English poster; not verified platform artwork","galleryCount":len(allposters),"scanned":len(measured),"verified":len(verified),"rejectionCounts":counts,"bestRejected":sorted(rejected,key=lambda c:c["components"]["similarity"],reverse=True)[:12],"layouts":layouts}
+          
+          # Default first batch covers reported examples plus popular titles; manual
+          # dispatch supports any contiguous batch from the stable priority ordering.
+          priority=["Street Fighter","The Hunting Wives","Pluribus","The Pitt","Supergirl","Toy Story 5","The End of Oak Street","Meet the Parents","Home for the Holidays","Slow Horses","High Potential","Nobody Wants This"]
+          def priority_key(entry):
+              title=entry[1]["title"]
+              return (priority.index(title) if title in priority else len(priority),title.casefold(),entry[0])
+          entries=[(k,catalog[k]) for k in target_ids]
+          offset=max(0,int(os.environ.get("AUDIT_OFFSET") or 0))
+          limit=max(1,min(20,int(os.environ.get("AUDIT_LIMIT") or 12)))
+          batch=entries[offset:offset+limit]
+          if not batch:raise RuntimeError("Empty comparison batch")
+          def safe_compare(entry):
+              try:return compare(entry)
+              except Exception as exc:
+                  print("Comparison failed",entry[0],type(exc).__name__,flush=True)
+                  return {"key":entry[0],"title":entry[1]["title"],"status":"comparison_failed","layouts":{}}
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              rows=list(pool.map(safe_compare,batch))
+          recommendations=sum(1 for r in rows for l in r["layouts"].values() if l["recommended"])
+          report={"schemaVersion":1,"mode":"staging_only","generatedAt":datetime.now(timezone.utc).isoformat(),"productionGeneratedAt":production.get("generatedAt"),"productionSnapshotSHA256":snapshot,"productionRef":PRODUCTION_REF,"policy":POLICY,"productionTitles":len(catalog),"productionLayouts":sum(len(r["layouts"]) for r in catalog.values()),"offset":offset,"batchSize":len(batch),"weights":WEIGHTS,"referenceType":"TMDB default English key art (not platform usage data)","rows":rows,"recommendations":recommendations}
+          with open("artwork-comparison.json","w",encoding="utf-8") as f:json.dump(report,f,ensure_ascii=False,indent=2)
+          def link(path,label):
+              return f"[{label}]({CDN}original{path})" if path else "—"
+          def fmt(c):
+              if not c:return "—"
+              score=c.get("score")
+              return f"{link(c['path'],'Image')} · {c.get('width','?')}×{c.get('height','?')} · {c.get('votes','?')} votes · {score if score is not None else 'unscored'}"
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as out:
+              out.write(f"# Rex artwork comparison — staging only\n\n{len(batch)} titles; {recommendations} proposed layout replacements. Production catalog: {len(catalog)} titles. No production files written.\n\nReference is TMDB's default English poster, not a confirmed streaming-platform poster. Scores are heuristics, not actual usage counts.\n\n| Title / layout | Reference | Current | Recommended | Other verified candidates |\n|---|---|---|---|---|\n")
+              for r in rows:
+                  title=r["title"].replace("|"," ")
+                  if not r["layouts"]:out.write(f"| {title} | — | {r['status']} | Retain | — |\n")
+                  for l,c in r["layouts"].items():
+                      out.write(f"| {title} / {l} | {link(r.get('reference'),'Key art')} | {fmt(c['current'])} | {fmt(c['recommended']) if c['recommended'] else 'Retain current'} | {'; '.join(fmt(a) for a in c['alternatives'])} |\n")
+          def card(c,label):
+              if not c:return '<div class="card"><b>'+html.escape(label)+'</b><p>Retain current</p></div>'
+              path=c["path"];url=CDN+"w342"+path
+              metadata=f"{c.get('width','?')}×{c.get('height','?')} · {c.get('votes','?')} votes · score {c.get('score','—')}"
+              return '<div class="card"><b>'+html.escape(label)+'</b><a href="'+html.escape(CDN+"original"+path,quote=True)+'"><img loading="lazy" src="'+html.escape(url,quote=True)+'"></a><p>'+html.escape(metadata)+'</p></div>'
+          with open("artwork-comparison.html","w",encoding="utf-8") as f:
+              f.write('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Rex artwork comparison</title><style>body{font:15px system-ui;background:#15161a;color:#eee;margin:24px}h1{font-size:28px}h2{margin-top:32px}.row{display:flex;gap:16px;overflow:auto}.card{flex:0 0 170px}.card img{width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:8px;margin-top:8px}.card p{color:#aaa;font-size:12px}small{color:#aaa}</style><h1>Rex artwork comparison</h1><p>Staging only. TMDB default key art is a reference proxy; no production artwork has been changed.</p>')
+              for r in rows:
+                  f.write('<h2>'+html.escape(r["title"])+'</h2>')
+                  if not r["layouts"]:f.write('<p>'+html.escape(r["status"])+'</p>')
+                  for l,c in r["layouts"].items():
+                      f.write('<h3>'+html.escape(l)+'</h3><div class="row">')
+                      f.write(card({"path":r["reference"]},"TMDB reference"))
+                      f.write(card(c["current"],"Current locked poster"))
+                      f.write(card(c["recommended"],"Recommended"))
+                      for a in c["alternatives"]: 
+                          if not c["recommended"] or a["path"]!=c["recommended"]["path"]:f.write(card(a,"Verified alternative"))
+                      f.write('</div>')
+          print(f"Staging comparison complete: {recommendations} recommendations; no production writes",flush=True)
+          if not any(r["status"]=="compared" for r in rows):raise RuntimeError("No titles could be compared")
+          PY
+      - name: Upload visual comparison report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rex-keyart-rollout-part-${{ matrix.offset }}
+          path: |
+            artwork-comparison.json
+            artwork-comparison.html
+          if-no-files-found: ignore
+          retention-days: 14
+
+  consolidate:
+    needs: compare
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rex-keyart-rollout-part-*
+          path: parts
+      - name: Verify complete coverage and consolidate staging reports
+        run: |
+          python3 <<'PY'
+          import json, pathlib, hashlib, urllib.request, html, re, collections
+          from datetime import datetime, timezone
+          ref="31e32b0859f5d336b70662edc4e669bee1fc78be"
+          url=f"https://raw.githubusercontent.com/Junior2237/rex-poster-test/{ref}/face_safe_posters.json"
+          with urllib.request.urlopen(url,timeout=30) as f:
+              production=json.load(f)
+          catalog=production["overrides"]
+          target_ids=sorted(catalog,key=lambda k:(k not in ("movie:1170608","tv:291507","movie:1281331"),k))
+          catalog={k:catalog[k] for k in target_ids if k in catalog}
+          if len(catalog)!=len(target_ids):raise RuntimeError("Target missing from frozen catalog")
+          snapshot=hashlib.sha256(json.dumps(catalog,sort_keys=True).encode()).hexdigest()
+          files=sorted(pathlib.Path("parts").glob("*/artwork-comparison.json"))
+          parts=[json.loads(f.read_text()) for f in files]
+          if not parts:
+              raise RuntimeError("No staging reports")
+          rows=[]
+          for part in sorted(parts,key=lambda p:p["offset"]):
+              if part["productionSnapshotSHA256"]!=snapshot or part["productionRef"]!=ref or part["mode"]!="staging_only":
+                  raise RuntimeError("Inconsistent production snapshots")
+              if part["weights"]!=parts[0]["weights"] or part["policy"]!=parts[0]["policy"]:
+                  raise RuntimeError("Inconsistent scoring policy")
+              rows.extend(part["rows"])
+          keys=[r["key"] for r in rows]
+          if len(set(keys))!=len(keys):
+              raise RuntimeError("Duplicate titles")
+          missing=sorted(set(catalog)-set(keys))
+          unknown=sorted(set(keys)-set(catalog))
+          if unknown:
+              raise RuntimeError("Unexpected titles")
+          for r in rows:
+              expected=catalog[r["key"]]["layouts"]
+              if r["status"]=="compared" and set(r["layouts"])!=set(expected):
+                  raise RuntimeError("Missing layout for compared title")
+              for layout,c in r["layouts"].items():
+                  if c["current"]["path"]!=expected[layout]["posterPath"]:
+                      raise RuntimeError("Current poster does not match frozen snapshot")
+          statuses=dict(collections.Counter(r["status"] for r in rows))
+          recs=sum(1 for r in rows for l in r["layouts"].values() if l["recommended"])
+          layouts=sum(len(r["layouts"]) for r in rows)
+          report={**parts[0],"generatedAt":datetime.now(timezone.utc).isoformat(),"offset":0,"batchSize":len(rows),"rows":rows,"recommendations":recs,"coverage":{"expectedTitles":len(catalog),"includedTitles":len(rows),"comparedLayouts":layouts,"expectedLayouts":sum(len(r["layouts"]) for r in catalog.values()),"statuses":statuses,"missingTitles":missing,"complete":not missing and statuses.get("compared",0)==len(catalog)}}
+          pathlib.Path("artwork-comparison.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          chunks=[]
+          for p in sorted(parts,key=lambda p:p["offset"]):
+              f=pathlib.Path("parts")/f"rex-keyart-rollout-part-{p['offset']}"/"artwork-comparison.html"
+              if f.exists():
+                  chunk=f.read_text()
+                  match=re.search(r"<h2>",chunk)
+                  if match:chunks.append(chunk[match.start():])
+          title=f"Rex full catalog key-art upgrade — {len(rows)}/{len(catalog)} titles, {recs} proposed layout replacements"
+          page='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{font:15px system-ui;background:#15161a;color:#eee;margin:24px}h2{margin-top:32px}.row{display:flex;gap:16px;overflow:auto}.card{flex:0 0 170px}.card img{width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:8px;margin-top:8px}.card p{color:#aaa;font-size:12px}</style><h1>'+html.escape(title)+'</h1><p>Staging only; no production changes. TMDB default artwork is a proxy. Comparison failures retain the current locked poster.</p><p>'+html.escape(str(report["coverage"]))+'</p>'+''.join(chunks)
+          pathlib.Path("artwork-comparison.html").write_text(page)
+          import os
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("# "+title+"\n\n")
+              f.write("Coverage: "+str(report["coverage"])+"\n\nProduction locks untouched. Download the consolidated artifact.\n")
+          print(json.dumps(report["coverage"]),flush=True)
+          if not report["coverage"]["complete"]:
+              raise RuntimeError("Incomplete comparison: review coverage and retry unsuccessful titles")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: rex-keyart-rollout-full
+          path: |
+            artwork-comparison.json
+            artwork-comparison.html
+          if-no-files-found: error
+          retention-days: 14
+
+  promote:
+    needs: consolidate
+    if: ${{ needs.consolidate.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rex-keyart-rollout-full
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install requests
+      - run: npm install --no-save --ignore-scripts terser@5.39.0
+      - name: Validate all recommendations and publish a single atomic artwork update
+        env:
+          PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN }}
+        run: |
+          python3 <<'PY'
+          import os,json,hashlib,copy,re,base64,subprocess,tempfile,requests
+          from datetime import datetime,timezone
+          from pathlib import Path
+          ref="31e32b0859f5d336b70662edc4e669bee1fc78be"
+          report=json.loads(Path("artwork-comparison.json").read_text())
+          api="https://api.github.com/repos/Junior2237/rex-poster-test"
+          raw="https://raw.githubusercontent.com/Junior2237/rex-poster-test/"
+          token=os.environ["PUBLISH_TOKEN"].strip()
+          if not token:raise RuntimeError("Missing existing artwork publishing credential")
+          print("::add-mask::"+token)
+          session=requests.Session()
+          session.headers.update({"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"})
+          def gh(method,path,**kwargs):
+              r=session.request(method,api+path,timeout=60,**kwargs)
+              if not r.ok:raise RuntimeError(f"GitHub {method} {path}: HTTP {r.status_code}")
+              return r.json()
+          def get_file(path,revision):
+              r=requests.get(raw+revision+"/"+path,timeout=45)
+              r.raise_for_status()
+              return r.text
+          frozen=json.loads(get_file("face_safe_posters.json",ref))
+          head=gh("GET","/git/ref/heads/main")["object"]["sha"]
+          live=json.loads(get_file("face_safe_posters.json",head))
+          if frozen!=live:raise RuntimeError("Production manifest changed since audit; refusing stale promotion")
+          catalog=frozen["overrides"]
+          snapshot=hashlib.sha256(json.dumps(catalog,sort_keys=True).encode()).hexdigest()
+          if report["productionRef"]!=ref or report["productionSnapshotSHA256"]!=snapshot or report["mode"]!="staging_only":raise RuntimeError("Report snapshot mismatch")
+          if not report["coverage"]["complete"] or report["coverage"]["comparedLayouts"]!=sum(len(r["layouts"]) for r in catalog.values()):raise RuntimeError("Incomplete catalog coverage")
+          if len(report["rows"])!=len(catalog) or set(r["key"] for r in report["rows"])!=set(catalog):raise RuntimeError("Catalog membership mismatch")
+          # Re-check every recommendation, independently of ranking.
+          changes=[]
+          out=copy.deepcopy(live)
+          for row in report["rows"]:
+              key=row["key"]
+              if row["status"]!="compared" or set(row["layouts"])!=set(catalog[key]["layouts"]):raise RuntimeError("Incomplete title "+key)
+              for layout,record in row["layouts"].items():
+                  old=record["current"]
+                  existing=catalog[key]["layouts"][layout]
+                  if old["path"]!=existing["posterPath"]:raise RuntimeError("Stale lock "+key)
+                  c=record["recommended"]
+                  if c is None:continue
+                  if not re.fullmatch(r"/[A-Za-z0-9_-]+\.(jpg|jpeg|png|webp)",c["path"],re.I) or c["path"]==old["path"]:raise RuntimeError("Invalid replacement "+key)
+                  if c["path"] in ("/q8oPUh5C2VobBBTqvtiOz0GNJrX.jpg","/iXFOL9hCoCHFGACjJSIrY8eLlSY.jpg"):raise RuntimeError("Rejected path "+key)
+                  if c.get("textCheck")!="clear" or c.get("textModel")!="ppocrv3-en" or c.get("faceCheck")!="clear" or not 0<=c["safeLayouts"].get(layout,1)<=.04 or not 0<=old.get("safeLayouts",{}).get(layout,1)<=.04:raise RuntimeError("Unverified recommendation "+key)
+                  w,h=c["width"],c["height"]
+                  ow,oh=old["width"],old["height"]
+                  sim,prev=c["components"]["similarity"],old["components"]["similarity"]
+                  d=c["displayDetail"]
+                  if w<1000 or h<1500 or d["width"]<780 or d["score"]<.8 or d["edgeStrength"]<.012:raise RuntimeError("Quality floor violation "+key)
+                  exact=sim>=.50 and sim-prev>=.05 and w>=max(1200,min(2000,ow)*.6) and h>=max(1800,min(3000,oh)*.6)
+                  weak=prev<.20 and sim>=.40 and sim-prev>=.30 and w>=max(1800,min(2000,ow)) and h>=max(2700,min(3000,oh))
+                  low=ow<1000 and sim>=max(.40,prev-.02) and w>=ow*1.5 and h>=oh*1.5
+                  if not (exact or weak or low):raise RuntimeError("Similarity policy violation "+key)
+                  # Retain the original baseline and all other title metadata.
+                  choice=copy.deepcopy(existing)
+                  choice.update(posterPath=c["path"],before=existing["after"],after=c["safeLayouts"][layout],textCheck="clear",textModel="ppocrv3-en",faceCheck="clear",selection="alternate",width=w,height=h,displayDetail=d,keyArtPriority={"runId":int(os.environ["GITHUB_RUN_ID"]),"similarity":sim,"previousSimilarity":prev,"reason":c["upgradeReason"]})
+                  if "displayDetail" in existing:choice["displayPreviousDetail"]=existing["displayDetail"]
+                  # Drop stale face statistics attached to the previous image.
+                  for field in ("faceCount","faceAssessment"):choice.pop(field,None)
+                  out["overrides"][key]["layouts"][layout]=choice
+                  changes.append({"key":key,"layout":layout,"from":old["path"],"to":c["path"],"oldSimilarity":prev,"newSimilarity":sim,"reason":c["upgradeReason"]})
+          if len(changes)!=report["recommendations"]:raise RuntimeError("Recommendation count mismatch")
+          changed={(c["key"],c["layout"]) for c in changes}
+          if len(changed)!=len(changes):raise RuntimeError("Duplicate recommendation")
+          total=sum(len(r["layouts"]) for r in catalog.values())
+          for key,row in catalog.items():
+              for layout,old in row["layouts"].items():
+                  if (key,layout) not in changed and out["overrides"][key]["layouts"][layout]!=old:raise RuntimeError("Unrelated lock changed")
+          if not changes:
+              Path("rollout-result.json").write_text(json.dumps({"changed":0,"retained":total,"published":False},indent=2))
+              print("No eligible replacements; production untouched")
+              raise SystemExit(0)
+          out["generatedAt"]=datetime.now(timezone.utc).isoformat()
+          out["keyArtFullRollout"]={"runId":int(os.environ["GITHUB_RUN_ID"]),"snapshot":ref,"changed":len(changes),"retained":total-len(changes),"changes":changes}
+          # One migration for affected titles only. Existing lock keys are
+          # preserved exactly for all other titles. Keep all three templates
+          # compatible with Rex's 32 KiB maximum.
+          renderers=["rex_top20_regular_logo_renderer.html","rex_top20_logo_renderer.html","rex_oversized_apple_style_unnumbered.html"]
+          affected=sorted(set(c["key"] for c in changes))
+          payload={"face_safe_posters.json":json.dumps(out,ensure_ascii=False,indent=2)+"\n"}
+          def base36(n):
+              chars="0123456789abcdefghijklmnopqrstuvwxyz"
+              v=""
+              while n:n,r=divmod(n,36);v=chars[r]+v
+              return v or "0"
+          # Type + compact numeric ID prevents cross-media lock migrations.
+          packed="|".join(("m" if k.startswith("movie:") else "t")+base36(int(k.split(":")[1])) for k in affected)
+          test_items=[{"id":k.split(":")[1],"mediaType":k.split(":")[0],"changed":k in affected} for k in catalog]
+          for path in renderers:
+              old=get_file(path,head)
+              if old!=get_file(path,ref):raise RuntimeError("Renderer changed after frozen audit")
+              match=re.search(r"function _pkey\(item\)\{.*?\}(?=function _pread\()",old,re.S)
+              if not match:raise RuntimeError("Missing renderer lock function")
+              oldfn=match.group()
+              # Prefix revision 4 is chosen only for titles in this rollout,
+              # otherwise the already deployed v2/v3 expression is unchanged.
+              marker="return id?'rex-permanent-"
+              if marker not in oldfn:raise RuntimeError("Unexpected lock implementation")
+              newfn=oldfn.replace(marker,"if(id&&('|"+packed+"|').indexOf('|'+(kind==='movie'?'m':kind==='tv'?'t':'x')+Number(id).toString(36)+'|')>=0)return 'rex-permanent-"+("regular" if "regular" in path else "oversized")+"-v4:'+kind+':'+id;"+marker,1)
+              verify="const oldKey=("+oldfn.replace("function _pkey","function") +");const newKey=("+newfn.replace("function _pkey","function")+");for(const i of "+json.dumps(test_items)+"){const a=oldKey(i),b=newKey(i);if(i.changed?(a===b||!b.includes('-v4:')):a!==b)throw Error('Lock migration mismatch '+i.id);}"
+              subprocess.run(["node","-e",verify],check=True)
+              new=old[:match.start()]+newfn+old[match.end():]
+              if len(new.encode())>32768:
+                  # Minify JavaScript syntax only; leave markup, CSS, names
+                  # and functionality unchanged. Validate each script.
+                  def minify(m):
+                      script=m.group(2)
+                      result=subprocess.run(["node","node_modules/terser/bin/terser","--comments","false"],input=script,text=True,capture_output=True,check=True).stdout.strip()
+                      return m.group(1)+result+"</script>"
+                  new=re.sub(r"(<script[^>]*>)(.*?)</script>",minify,new,flags=re.S)
+              if len(new.encode())>32768:raise RuntimeError("Rex template exceeds 32 KiB "+path)
+              for script in re.findall(r"<script[^>]*>(.*?)</script>",new,re.S):
+                  subprocess.run(["node","-e","new Function(require('node:fs').readFileSync(0,'utf8'));"],input=script,text=True,check=True)
+              payload[path]=new
+          # Git data API: one tree + one commit, fast-forward only, no
+          # partial file publication. Concurrent list sync cannot be overwritten.
+          parent=gh("GET","/git/commits/"+head)
+          entries=[]
+          for path,content in payload.items():
+              blob=gh("POST","/git/blobs",json={"content":content,"encoding":"utf-8"})
+              entries.append({"path":path,"mode":"100644","type":"blob","sha":blob["sha"]})
+          tree=gh("POST","/git/trees",json={"base_tree":parent["tree"]["sha"],"tree":entries})
+          commit=gh("POST","/git/commits",json={"message":"Publish full verified key-art upgrade with targeted lock migration","tree":tree["sha"],"parents":[head]})
+          gh("PATCH","/git/refs/heads/main",json={"sha":commit["sha"],"force":False})
+          if gh("GET","/git/ref/heads/main")["object"]["sha"]!=commit["sha"]:raise RuntimeError("Post-publication head mismatch")
+          published=json.loads(get_file("face_safe_posters.json",commit["sha"]))
+          if published!=out:raise RuntimeError("Manifest readback mismatch")
+          result={"changed":len(changes),"titlesChanged":len(affected),"retained":total-len(changes),"published":True,"commit":commit["sha"],"changes":changes,"rendererSizes":{p:len(payload[p].encode()) for p in renderers}}
+          Path("rollout-result.json").write_text(json.dumps(result,indent=2))
+          print("ROLLOUT_RESULT "+json.dumps({k:v for k,v in result.items() if k!="changes"}),flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write(f"# Published artwork upgrade\n\n{len(changes)} replacements; {total-len(changes)} preserved; {len(affected)} affected titles. Commit: {commit['sha']}\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: rex-keyart-rollout-result
+          path: rollout-result.json
+          if-no-files-found: warn
