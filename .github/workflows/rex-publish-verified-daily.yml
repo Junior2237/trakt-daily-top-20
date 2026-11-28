@@ -1,0 +1,74 @@
+name: Rex Publish Verified Daily Trakt Lists
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rex-publish-verified-daily.yml']
+  workflow_run:
+    workflows: ["Today's Top 20 Movies and TV Shows"]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: rex-verified-daily-publisher
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install requests
+      - name: Verify actual Trakt membership and publish public title metadata
+        env:
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TRAKT_TOKENS: ${{ secrets.TRAKT_TOKENS }}
+          PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN }}
+        run: |
+          python3 <<'PY'
+          import json, os, requests, base64
+          from datetime import datetime, timezone
+          token=json.loads(os.environ["TRAKT_TOKENS"])["access_token"]
+          pub=os.environ["PUBLISH_TOKEN"].strip()
+          for secret in (token,pub):
+              print("::add-mask::"+secret,flush=True)
+          headers={"Authorization":"Bearer "+token,"trakt-api-key":os.environ["TRAKT_CLIENT_ID"].strip(),"trakt-api-version":"2","Accept":"application/json","Content-Type":"application/json","User-Agent":"TraktDailyTop20/6.0"}
+          lists={}
+          for slug,kind in [("today-s-top-20-movies","movie"),("today-s-top-20-tv-shows","show")]:
+              r=requests.get("https://api.trakt.tv/users/junior2237/lists/"+slug+"/items",headers=headers,params={"page":1,"limit":100,"extended":"full"},timeout=30)
+              if not r.ok:raise RuntimeError(f"Trakt readback failed: HTTP {r.status_code}")
+              data=r.json()
+              if isinstance(data,dict):data=data.get("items")
+              if not isinstance(data,list) or len(data)!=20:raise RuntimeError("Expected exactly 20 personal list entries")
+              result=[]
+              for i,row in enumerate(data):
+                  item=row.get(kind)
+                  if not isinstance(item,dict) or not isinstance(item.get("ids"),dict):raise RuntimeError("Invalid Trakt title")
+                  ids=item["ids"]
+                  tmdb=ids.get("tmdb")
+                  if not isinstance(tmdb,int) or tmdb<=0:raise RuntimeError("Missing TMDB ID")
+                  # Only public title metadata; no account data or tokens.
+                  subject={k:item[k] for k in ("title","year","rating","votes","released","first_aired") if k in item}
+                  subject["ids"]={k:ids[k] for k in ("tmdb","imdb","trakt") if k in ids}
+                  result.append({"rank":row.get("rank") or i+1,kind:subject})
+              result.sort(key=lambda x:x["rank"])
+              if [x["rank"] for x in result]!=list(range(1,21)) or len({x[kind]["ids"]["tmdb"] for x in result})!=20:raise RuntimeError("Invalid list ranks or duplicate membership")
+              lists[slug]=result
+              print(slug+": 20 verified titles",flush=True)
+              for x in result:print(str(x["rank"])+". "+x[kind]["title"],flush=True)
+          snapshot={"schemaVersion":1,"source":"authenticated-trakt-readback","user":"junior2237","generatedAt":datetime.now(timezone.utc).isoformat(),"lists":lists}
+          body=(json.dumps(snapshot,ensure_ascii=False,indent=2)+"\n").encode()
+          api="https://api.github.com/repos/Junior2237/rex-poster-test/contents/verified_daily_trakt.json"
+          gh={"Authorization":"Bearer "+pub,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
+          old=requests.get(api,headers=gh,params={"ref":"main"},timeout=30)
+          payload={"message":"Publish authenticated daily Trakt membership snapshot","branch":"main","content":base64.b64encode(body).decode()}
+          if old.status_code==200:payload["sha"]=old.json()["sha"]
+          elif old.status_code!=404:raise RuntimeError(f"Snapshot read failed: HTTP {old.status_code}")
+          r=requests.put(api,headers=gh,json=payload,timeout=30)
+          if r.status_code not in (200,201):raise RuntimeError(f"Snapshot publish failed: HTTP {r.status_code}")
+          print("Published 40 verified titles; commit "+r.json()["commit"]["sha"],flush=True)
+          PY
