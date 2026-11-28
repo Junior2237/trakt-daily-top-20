@@ -71,6 +71,7 @@ jobs:
           text_counts = {"clear":0,"text":0,"unknown":0}
           count_lock = threading.Lock()
           assessments = {}
+          pixel_signatures = {}
           def credential(name):
               value = os.environ.get(name, "").strip()
               if not value or any(c.isspace() or ord(c) < 32 or ord(c) >= 127 for c in value):
@@ -257,6 +258,12 @@ jobs:
                   response.raise_for_status()
                   image = cv2.imdecode(np.frombuffer(response.content,dtype=np.uint8),cv2.IMREAD_COLOR)
                   status = text_check_image(image) if image is not None else "unknown"
+                  if status == "clear":
+                      rgb = cv2.cvtColor(cv2.resize(image,(4,6),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2RGB)
+                      levels = rgb.flatten() >> 4
+                      packed = (levels[::2] << 4) | levels[1::2]
+                      with count_lock:
+                          pixel_signatures[path] = base64.b64encode(packed.tobytes()).decode("ascii")
               except (requests.RequestException,cv2.error,ValueError,TypeError,AttributeError):
                   status = "unknown"
               with count_lock:
@@ -530,6 +537,10 @@ jobs:
                   out.write(f"\n{count}/{limit} eligible source titles.\n")
                   out.flush()
                   print(f"{name}: {count}/{limit}")
+          for key, row in choices.items():
+              for layout, approval in row["layouts"].items():
+                  if layout not in locked.get(key, {}).get("layouts", {}):
+                      approval["pixelSignature"] = pixel_signatures[approval["posterPath"]]
           # Publish only a small JSON manifest with public TMDB paths and scores.
           # Never overwrite the manually curated artwork registry.
           if any(c.get("posterPath") in REJECTED_POSTERS or c.get("textCheck") != "clear" or c.get("textModel") != "ppocrv3-en" or c.get("faceCheck") != "clear" for r in choices.values() for c in r["layouts"].values()):
