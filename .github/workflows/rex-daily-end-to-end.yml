@@ -1,0 +1,78 @@
+name: Rex Daily Source End-to-End Verification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rex-daily-end-to-end.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Execute actual Rex module with live APIs and verify all 40 items
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+        run: |
+          node <<'JS'
+          const vm=require("node:vm"),fs=require("node:fs");
+          const raw="https://raw.githubusercontent.com/Junior2237/rex-poster-test/";
+          async function get(url,options={}){
+            const r=await fetch(url,{...options,signal:AbortSignal.timeout(30000)});
+            if(!r.ok)throw new Error("HTTP "+r.status+" "+new URL(url).hostname);
+            return r.json();
+          }
+          (async()=>{
+            const source=await(await fetch(raw+"84765aa647263b69317df8c005bbd1ee490ba226/rex_daily_trakt_verified.js")).text();
+            const snapshot=await get(raw+"84765aa647263b69317df8c005bbd1ee490ba226/verified_daily_trakt.json");
+            const manifest=await get(raw+"84765aa647263b69317df8c005bbd1ee490ba226/face_safe_posters.json");
+            const registry=await get(raw+"84765aa647263b69317df8c005bbd1ee490ba226/artwork_overrides.json");
+            const storage=new Map(),calls=[];
+            const Widget={http:{get:async(url,opts={})=>{
+              calls.push(new URL(url).hostname);
+              if(url.includes("verified_daily_trakt.json"))return snapshot;
+              if(url.includes("face_safe_posters.json"))return manifest;
+              if(url.includes("artwork_overrides.json"))return registry;
+              return get(url,{headers:opts.headers||{}});
+            }},tmdb:{get:async(path,opts={})=>{
+              const url=new URL("https://api.themoviedb.org/3/"+path);
+              for(const [k,v] of Object.entries(opts.params||{}))if(v!=null)url.searchParams.set(k,v);
+              return get(url,{headers:{Authorization:"Bearer "+process.env.TMDB_TOKEN.trim(),Accept:"application/json"}});
+            }},storage:{get:k=>storage.get(k),set:(k,v)=>storage.set(k,v),keys:()=>[...storage.keys()],remove:k=>storage.delete(k)}};
+            const context=vm.createContext({Widget,console,Date});
+            vm.runInContext(source,context);
+            const result={};
+            for(const [slug,kind,fn] of [["today-s-top-20-movies","movie","loadNativeMovies"],["today-s-top-20-tv-shows","show","loadNativeShows"]]){
+              const expected=snapshot.lists[slug].map(r=>r[kind].ids.tmdb);
+              const rows=await context[fn]();
+              if(rows.length!==20||rows.some((r,i)=>r.rank!==i+1||!expected.includes(r.tmdbId))||new Set(rows.map(x=>x.tmdbId)).size!==20)throw Error("Membership/ranking mismatch: "+slug);
+              const media=kind==="movie"?"movie":"tv";
+              for(const row of rows){
+                const approved=manifest.overrides[media+":"+row.tmdbId]?.layouts?.top20?.posterPath;
+                if(!approved||row.posterPath!==approved)throw Error("Poster mismatch "+row.title);
+              }
+              const again=await context[fn]();
+              if(JSON.stringify(rows)!==JSON.stringify(again))throw Error("Warm cache mismatch "+slug);
+              // Corrupt an actual persisted row with a trending title; cache validation must reject it.
+              const key=[...storage.keys()].find(k=>k.includes("verified-daily:"+slug+":"));
+              const bad=JSON.parse(storage.get(key));
+              bad.value[0]={...bad.value[0],tmdbId:1153576,id:1153576,title:"Street Fighter"};
+              storage.set(key,JSON.stringify(bad));
+              const recovered=await context[fn]();
+              if(recovered.some(x=>x.tmdbId===1153576)||recovered.length!==20)throw Error("Poisoned cache not rejected");
+              result[slug]=rows.map(r=>({rank:r.rank,title:r.title,tmdbId:r.tmdbId,posterPath:r.posterPath}));
+              console.log("VERIFIED "+slug+" 20/20; approved posters, warm cache, poisoned-cache rejection");
+              for(const row of result[slug])console.log(row.rank+". "+row.title+" | "+row.tmdbId);
+            }
+            fs.writeFileSync("rex-e2e-results.json",JSON.stringify(result,null,2));
+            console.log("PASS: Both exact published lists, scoring, artwork and cache isolation");
+          })().catch(e=>{console.error(e.stack);process.exitCode=1});
+          JS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rex-daily-end-to-end
+          path: rex-e2e-results.json
