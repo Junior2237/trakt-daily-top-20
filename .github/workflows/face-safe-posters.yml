@@ -578,16 +578,11 @@ jobs:
                   print("RENDERED COMPARISON",json.dumps({"title":row["title"],"layout":layout,"old":c["posterPath"],"oldDetail":baseline,"measured":len(measured),"bestCandidates":[{"path":p["file_path"],"detail":q} for p,q in measured[:3]],"selected":chosen[layout]["posterPath"]}),flush=True)
               return key,{**row,"layouts":chosen},changes
 
-          # Start with the reported examples, then audit all titles by a stable
-          # queue. This only changes audit order, not candidate eligibility.
-          reported={"movie:1153576","tv:244447"}
-          pending=sorted([(key,row) for key,row in locked.items() if any(c.get("displayAuditVersion")!=DISPLAY_AUDIT_VERSION for c in row["layouts"].values())],key=lambda e:(e[0] not in reported,e[0]))
+          # Approvals are immutable. Quality investigations must run in an
+          # isolated staging workflow and never modify production approvals.
           display_upgrades=[]
-          with ThreadPoolExecutor(max_workers=4) as pool:
-              for key,row,changes in pool.map(audit_display,pending[:DISPLAY_AUDIT_BATCH]):
-                  locked[key]=row
-                  display_upgrades.extend(changes)
-          print("RENDERED SIZE UPGRADES",json.dumps(display_upgrades),flush=True)
+          original_approvals={key:{layout:c["posterPath"] for layout,c in row["layouts"].items()} for key,row in locked.items()}
+          print("Permanent approval lock: no automatic replacement of previously verified artwork",flush=True)
           choices = dict(locked)
           unresolved = {}
           # Reassess formerly pinned titles even if absent from current charts.
@@ -641,6 +636,8 @@ jobs:
           # Never overwrite the manually curated artwork registry.
           if any(c.get("posterPath") in REJECTED_POSTERS or c.get("textCheck") != "clear" or c.get("textModel") != "ppocrv3-en" or c.get("faceCheck") != "clear" for r in choices.values() for c in r["layouts"].values()):
               raise RuntimeError("Refusing to publish an unchecked replacement")
+          if any(choices.get(key,{}).get("layouts",{}).get(layout,{}).get("posterPath")!=path for key,layouts in original_approvals.items() for layout,path in layouts.items()):
+              raise RuntimeError("Refusing to change or remove an approved poster")
           if any(layout not in choices.get(key,{}).get("layouts",{}) for key,row in locked.items() for layout in row["layouts"]):
               raise RuntimeError("Refusing to remove a verified catalog selection")
           manifest = {"schemaVersion":1,"algorithm":"yunet-ppocr-v5","displayAuditVersion":DISPLAY_AUDIT_VERSION,"displayUpgrades":display_upgrades,"generatedAt":datetime.now(timezone.utc).isoformat(),"overrides":choices,"textScreening":text_counts,"unresolved":unresolved}
