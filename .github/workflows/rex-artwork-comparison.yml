@@ -1,16 +1,7 @@
-name: Rex Artwork Comparison (Staging)
+name: Rex Full Catalog Artwork Comparison (Staging)
 
 on:
   workflow_dispatch:
-    inputs:
-      offset:
-        description: "Start index in prioritized catalog"
-        default: "0"
-        type: string
-      limit:
-        description: "Titles to compare (1–20)"
-        default: "12"
-        type: string
   push:
     branches: [main]
     paths:
@@ -25,6 +16,11 @@ concurrency:
 
 jobs:
   compare:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        offset: [0, 20, 40, 60, 80, 100, 120, 140, 160]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -36,8 +32,8 @@ jobs:
       - name: Compare posters without changing approvals
         env:
           TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
-          AUDIT_OFFSET: ${{ inputs.offset || '0' }}
-          AUDIT_LIMIT: ${{ inputs.limit || '12' }}
+          AUDIT_OFFSET: ${{ matrix.offset }}
+          AUDIT_LIMIT: "20"
         run: |
           python3 <<'PY'
           import os, re, requests, time, json, hashlib, threading, tempfile, math, html
@@ -90,7 +86,7 @@ jobs:
                   return r.json()
               raise RuntimeError("API temporarily unavailable")
 
-          registry = get("https://raw.githubusercontent.com/Junior2237/rex-poster-test/refs/heads/main/artwork_overrides.json")
+          registry = get("https://raw.githubusercontent.com/Junior2237/rex-poster-test/cfe37c5976fcfe12d81041ba03fe52b2d740118f/artwork_overrides.json")
           if not registry or registry.get("schemaVersion") != 1:
               raise RuntimeError("Artwork registry unavailable")
           rules = registry["overrides"]
@@ -297,12 +293,14 @@ jobs:
                   return None
 
           # Read production ONLY. No write token or API mutation is present.
-          production=get("https://raw.githubusercontent.com/Junior2237/rex-poster-test/refs/heads/main/face_safe_posters.json")
+          production=get("https://raw.githubusercontent.com/Junior2237/rex-poster-test/cfe37c5976fcfe12d81041ba03fe52b2d740118f/face_safe_posters.json")
           if not production or production.get("schemaVersion")!=1 or not production.get("overrides"):
               raise RuntimeError("Production catalog unavailable")
           catalog=production["overrides"]
           snapshot=hashlib.sha256(json.dumps(catalog,sort_keys=True).encode()).hexdigest()
-          WEIGHTS={"similarity":.40,"popularity":.30,"quality":.25,"portrait":.05}
+          WEIGHTS={"similarity":.50,"popularity":.15,"quality":.30,"portrait":.05}
+          POLICY={"minimumSimilarity":.55,"minimumScoreGain":5,"minimumRelativeDetail":.85,"minimumRelativeEdgeStrength":.75,"minimumWidth":1200,"minimumHeight":1800,"minimumRelativeSourceWidth":.85,"minimumRelativeSourceHeight":.85}
+          PRODUCTION_REF="cfe37c5976fcfe12d81041ba03fe52b2d740118f"
           CDN="https://image.tmdb.org/t/p/"
           @lru_cache(maxsize=128)
           def small_image(path):
@@ -357,7 +355,7 @@ jobs:
               # A 1800x2700 poster can beat a less recognizable 2000x3000.
               size=min(1,math.sqrt(w*h/(2000*3000)))
               sharpness=min(1,detail["score"]/3.5) if detail else .5
-              return round(.8*size+.2*sharpness,4)
+              return round(.7*size+.3*sharpness,4)
           
           def portrait_score(p):
               return round(max(0,1-abs(p["width"]/p["height"]-2/3)/.12),4)
@@ -376,6 +374,45 @@ jobs:
           assert keyart_similarity(test,test)>keyart_similarity(test,np.zeros_like(test))
           print("Staging ranking and image similarity tests passed")
           
+          def eligible_upgrade(old,c,layout):
+              if not old or layout not in old.get("safeLayouts",{}) or layout not in c.get("safeLayouts",{}):
+                  return False
+              if c.get("textCheck")!="clear" or c.get("textModel")!="ppocrv3-en" or c.get("faceCheck")!="clear" or c["safeLayouts"][layout]>.04:
+                  return False
+              if c["path"]==old["path"] or c["score"]<old["score"]+POLICY["minimumScoreGain"]:
+                  return False
+              sim=c["components"]["similarity"]
+              if sim<POLICY["minimumSimilarity"] or sim<old["components"]["similarity"]:
+                  return False
+              floor_w=max(min(POLICY["minimumWidth"],old["width"]),min(2000,old["width"]*POLICY["minimumRelativeSourceWidth"]))
+              floor_h=max(min(POLICY["minimumHeight"],old["height"]),min(3000,old["height"]*POLICY["minimumRelativeSourceHeight"]))
+              if c["width"]<floor_w or c["height"]<floor_h:
+                  return False
+              before,after=old.get("displayDetail"),c.get("displayDetail")
+              if not before or not after or before["score"]<=0 or before["edgeStrength"]<=0:
+                  return False
+              return after["width"]>=min(780,before["width"]) and after["score"]>=before["score"]*POLICY["minimumRelativeDetail"] and after["edgeStrength"]>=before["edgeStrength"]*POLICY["minimumRelativeEdgeStrength"]
+
+          # Tests cover the failure modes in the initial comparison, including
+          # higher popularity with worse key-art similarity or rendered detail.
+          def upgrade_tests():
+              base={"path":"/old.jpg","width":2000,"height":3000,"score":45,"components":{"similarity":.3},"safeLayouts":{"top20":0},"textCheck":"clear","textModel":"ppocrv3-en","faceCheck":"clear","displayDetail":{"width":780,"score":2.0,"edgeStrength":.08}}
+              candidate={**base,"path":"/new.jpg","score":70,"components":{"similarity":.9},"displayDetail":{"width":780,"score":1.8,"edgeStrength":.07}}
+              assert eligible_upgrade(base,candidate,"top20")
+              assert not eligible_upgrade(base,{**candidate,"components":{"similarity":.2}},"top20")
+              assert not eligible_upgrade(base,{**candidate,"components":{"similarity":.5}},"top20")
+              assert not eligible_upgrade(base,{**candidate,"displayDetail":{"width":780,"score":1.6,"edgeStrength":.07}},"top20")
+              assert not eligible_upgrade(base,{**candidate,"displayDetail":{"width":780,"score":2,"edgeStrength":.05}},"top20")
+              assert not eligible_upgrade(base,{**candidate,"displayDetail":None},"top20")
+              assert not eligible_upgrade(base,{**candidate,"width":1300,"height":1950},"top20")
+              assert not eligible_upgrade(base,{**candidate,"score":49},"top20")
+              assert not eligible_upgrade(base,{**candidate,"textCheck":"text"},"top20")
+              assert not eligible_upgrade(base,{**candidate,"safeLayouts":{"trending":0}},"top20")
+              assert not eligible_upgrade(base,{**candidate,"safeLayouts":{"top20":.1}},"top20")
+              assert not eligible_upgrade(base,{**candidate,"path":base["path"]},"top20")
+              print("12 upgrade safeguard tests passed")
+          upgrade_tests()
+
           def compare(entry):
               key,row=entry
               kind,ident=key.split(":")
@@ -432,7 +469,7 @@ jobs:
                   floor_w=min(1200,old["width"]) if old else 1200
                   floor_h=min(1800,old["height"]) if old else 1800
                   alternatives=[c for c in alternatives if c["width"]>=floor_w and c["height"]>=floor_h]
-                  better=[c for c in alternatives if old and layout in old.get("safeLayouts",{}) and c["score"]>=old["score"]+5]
+                  better=[c for c in alternatives if eligible_upgrade(old,c,layout)]
                   layouts[layout]={"current":old or {"path":path,"score":None},"recommended":better[0] if better else None,"alternatives":alternatives[:3],"decision":"review_replacement" if better else "retain_current"}
               return {"key":key,"title":row["title"],"status":"compared","reference":ref,"referenceType":"TMDB default English poster; not verified platform artwork","galleryCount":len(allposters),"scanned":len(measured),"verified":len(verified),"layouts":layouts}
           
@@ -455,7 +492,7 @@ jobs:
           with ThreadPoolExecutor(max_workers=3) as pool:
               rows=list(pool.map(safe_compare,batch))
           recommendations=sum(1 for r in rows for l in r["layouts"].values() if l["recommended"])
-          report={"schemaVersion":1,"mode":"staging_only","generatedAt":datetime.now(timezone.utc).isoformat(),"productionGeneratedAt":production.get("generatedAt"),"productionSnapshotSHA256":snapshot,"productionTitles":len(catalog),"productionLayouts":sum(len(r["layouts"]) for r in catalog.values()),"offset":offset,"batchSize":len(batch),"weights":WEIGHTS,"referenceType":"TMDB default English key art (not platform usage data)","rows":rows,"recommendations":recommendations}
+          report={"schemaVersion":1,"mode":"staging_only","generatedAt":datetime.now(timezone.utc).isoformat(),"productionGeneratedAt":production.get("generatedAt"),"productionSnapshotSHA256":snapshot,"productionRef":PRODUCTION_REF,"policy":POLICY,"productionTitles":len(catalog),"productionLayouts":sum(len(r["layouts"]) for r in catalog.values()),"offset":offset,"batchSize":len(batch),"weights":WEIGHTS,"referenceType":"TMDB default English key art (not platform usage data)","rows":rows,"recommendations":recommendations}
           with open("artwork-comparison.json","w",encoding="utf-8") as f:json.dump(report,f,ensure_ascii=False,indent=2)
           def link(path,label):
               return f"[{label}]({CDN}original{path})" if path else "—"
@@ -495,9 +532,89 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: rex-artwork-comparison
+          name: rex-artwork-comparison-part-${{ matrix.offset }}
           path: |
             artwork-comparison.json
             artwork-comparison.html
           if-no-files-found: ignore
+          retention-days: 14
+
+  consolidate:
+    needs: compare
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rex-artwork-comparison-part-*
+          path: parts
+      - name: Verify complete coverage and consolidate staging reports
+        run: |
+          python3 <<'PY'
+          import json, pathlib, hashlib, urllib.request, html, re, collections
+          from datetime import datetime, timezone
+          ref="cfe37c5976fcfe12d81041ba03fe52b2d740118f"
+          url=f"https://raw.githubusercontent.com/Junior2237/rex-poster-test/{ref}/face_safe_posters.json"
+          with urllib.request.urlopen(url,timeout=30) as f:
+              production=json.load(f)
+          catalog=production["overrides"]
+          snapshot=hashlib.sha256(json.dumps(catalog,sort_keys=True).encode()).hexdigest()
+          files=sorted(pathlib.Path("parts").glob("*/artwork-comparison.json"))
+          parts=[json.loads(f.read_text()) for f in files]
+          if not parts:
+              raise RuntimeError("No staging reports")
+          rows=[]
+          for part in sorted(parts,key=lambda p:p["offset"]):
+              if part["productionSnapshotSHA256"]!=snapshot or part["productionRef"]!=ref or part["mode"]!="staging_only":
+                  raise RuntimeError("Inconsistent production snapshots")
+              if part["weights"]!=parts[0]["weights"] or part["policy"]!=parts[0]["policy"]:
+                  raise RuntimeError("Inconsistent scoring policy")
+              rows.extend(part["rows"])
+          keys=[r["key"] for r in rows]
+          if len(set(keys))!=len(keys):
+              raise RuntimeError("Duplicate titles")
+          missing=sorted(set(catalog)-set(keys))
+          unknown=sorted(set(keys)-set(catalog))
+          if unknown:
+              raise RuntimeError("Unexpected titles")
+          for r in rows:
+              expected=catalog[r["key"]]["layouts"]
+              if r["status"]=="compared" and set(r["layouts"])!=set(expected):
+                  raise RuntimeError("Missing layout for compared title")
+              for layout,c in r["layouts"].items():
+                  if c["current"]["path"]!=expected[layout]["posterPath"]:
+                      raise RuntimeError("Current poster does not match frozen snapshot")
+          statuses=dict(collections.Counter(r["status"] for r in rows))
+          recs=sum(1 for r in rows for l in r["layouts"].values() if l["recommended"])
+          layouts=sum(len(r["layouts"]) for r in rows)
+          report={**parts[0],"generatedAt":datetime.now(timezone.utc).isoformat(),"offset":0,"batchSize":len(rows),"rows":rows,"recommendations":recs,"coverage":{"expectedTitles":len(catalog),"includedTitles":len(rows),"comparedLayouts":layouts,"expectedLayouts":sum(len(r["layouts"]) for r in catalog.values()),"statuses":statuses,"missingTitles":missing,"complete":not missing and statuses.get("compared",0)==len(catalog)}}
+          pathlib.Path("artwork-comparison.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          chunks=[]
+          for p in sorted(parts,key=lambda p:p["offset"]):
+              f=pathlib.Path("parts")/f"rex-artwork-comparison-part-{p['offset']}"/"artwork-comparison.html"
+              if f.exists():
+                  chunk=f.read_text()
+                  match=re.search(r"<h2>",chunk)
+                  if match:chunks.append(chunk[match.start():])
+          title=f"Rex full catalog staging comparison — {len(rows)}/{len(catalog)} titles, {recs} proposed layout replacements"
+          page='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{font:15px system-ui;background:#15161a;color:#eee;margin:24px}h2{margin-top:32px}.row{display:flex;gap:16px;overflow:auto}.card{flex:0 0 170px}.card img{width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:8px;margin-top:8px}.card p{color:#aaa;font-size:12px}</style><h1>'+html.escape(title)+'</h1><p>Staging only; no production changes. TMDB default artwork is a proxy. Comparison failures retain the current locked poster.</p><p>'+html.escape(str(report["coverage"]))+'</p>'+''.join(chunks)
+          pathlib.Path("artwork-comparison.html").write_text(page)
+          import os
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("# "+title+"\n\n")
+              f.write("Coverage: "+str(report["coverage"])+"\n\nProduction locks untouched. Download the consolidated artifact.\n")
+          print(json.dumps(report["coverage"]),flush=True)
+          if not report["coverage"]["complete"]:
+              raise RuntimeError("Incomplete comparison: review coverage and retry unsuccessful titles")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: rex-artwork-comparison-full
+          path: |
+            artwork-comparison.json
+            artwork-comparison.html
+          if-no-files-found: error
           retention-days: 14
