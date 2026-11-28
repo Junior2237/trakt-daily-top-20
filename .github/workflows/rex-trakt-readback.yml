@@ -1,0 +1,49 @@
+name: Rex Trakt Membership Readback
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rex-trakt-readback.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install requests
+      - name: Read actual Trakt lists using existing authorization
+        env:
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TRAKT_TOKENS: ${{ secrets.TRAKT_TOKENS }}
+        run: |
+          python3 <<'PY'
+          import json, os, requests
+          tokens=json.loads(os.environ["TRAKT_TOKENS"])
+          token=tokens["access_token"]
+          print("::add-mask::"+token,flush=True)
+          headers={"Authorization":"Bearer "+token,"trakt-api-key":os.environ["TRAKT_CLIENT_ID"].strip(),"trakt-api-version":"2","Accept":"application/json","Content-Type":"application/json","User-Agent":"TraktDailyTop20/6.0"}
+          result={}
+          for slug,kind in [("today-s-top-20-movies","movie"),("today-s-top-20-tv-shows","show")]:
+              r=requests.get("https://api.trakt.tv/users/junior2237/lists/"+slug+"/items",headers=headers,params={"page":1,"limit":100,"extended":"full"},timeout=30)
+              if not r.ok:raise RuntimeError(f"Read-only Trakt verification failed: HTTP {r.status_code}")
+              data=r.json()
+              if isinstance(data,dict):data=data.get("items",[])
+              if not isinstance(data,list):raise RuntimeError("Unexpected list response")
+              rows=[]
+              for i,row in enumerate(data):
+                  item=row.get(kind)
+                  if item:rows.append({"rank":row.get("rank") or i+1,"title":item.get("title"),"tmdb":item.get("ids",{}).get("tmdb")})
+              rows.sort(key=lambda x:x["rank"])
+              result[slug]=rows
+              print(f"{slug}: {len(rows)} titles")
+              for row in rows:print(f"{row['rank']}. {row['title']} | TMDB {row['tmdb']}")
+          with open("trakt-readback.json","w") as f:json.dump(result,f,indent=2)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rex-live-trakt-readback
+          path: trakt-readback.json
