@@ -1,0 +1,56 @@
+name: Rex Movie Ranking Audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rex-movie-ranking-audit.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify real movie scores using production ranking code
+        env:
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TRAKT_TOKENS: ${{ secrets.TRAKT_TOKENS }}
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+        run: |
+          node <<'JS'
+          const fs=require("node:fs");
+          const main=async()=>{
+            const tokens=JSON.parse(process.env.TRAKT_TOKENS);
+            console.log("::add-mask::"+tokens.access_token);
+            const headers={Authorization:"Bearer "+tokens.access_token,"trakt-api-key":process.env.TRAKT_CLIENT_ID.trim(),"trakt-api-version":"2",Accept:"application/json","User-Agent":"TraktDailyTop20/6.0"};
+            const get=async(url,headers={})=>{const r=await fetch(url,{headers,signal:AbortSignal.timeout(25000)});if(!r.ok)throw Error("HTTP "+r.status+" "+new URL(url).hostname);return r.json()};
+            const source=await (await fetch("https://raw.githubusercontent.com/Junior2237/rex-poster-test/88c24c52e05e068e167b09edc5a32940623e93fb/rex_trakt_native_posters_test.js")).text();
+            const start=source.indexOf("function dailyAdjustedRating("),end=source.indexOf("async function loadNativeList(");
+            if(start<0||end<0)throw Error("Source ranking functions missing");
+            const api=new Function("Widget","unwrap","errorText","BATCH_SIZE",source.slice(start,end)+";return {dailyQualityScore,fetchDailyImdbRatings,completeDailyMovieRatings,dailyMovieScore,rankDailyMovies,movieRatingDisagrees};")({http:{get:async(url,opts)=>get(url,opts?.headers)}},x=>x,e=>String(e),4);
+            let rows=await get("https://api.trakt.tv/users/junior2237/lists/today-s-top-20-movies/items?page=1&limit=100&extended=full",headers);
+            if(!Array.isArray(rows))rows=rows.items;
+            if(!Array.isArray(rows)||rows.length!==20)throw Error("Unexpected Trakt membership");
+            const inputs=await Promise.all(rows.map(async(row,index)=>{
+              const movie=row.movie;
+              if(!movie?.ids?.tmdb)throw Error("Missing TMDB ID");
+              let art={};
+              try{const d=await get("https://api.themoviedb.org/3/movie/"+movie.ids.tmdb+"?language=en-US",{Authorization:"Bearer "+process.env.TMDB_TOKEN.trim(),Accept:"application/json"});art={rating:d.vote_average,votes:d.vote_count}}catch(e){console.warn("TMDB unavailable",movie.title,String(e))}
+              return {title:movie.title,id:movie.ids.tmdb,mediaType:"movie",rank:row.rank||index+1,_dailyImdbId:movie.ids.imdb,_dailyTraktRaw:movie.rating,_dailyTmdbRaw:art.rating,_dailyQuality:api.dailyQualityScore(movie,art),traktVotes:movie.votes,tmdbVotes:art.votes};
+            }));
+            const ratings=await api.completeDailyMovieRatings(inputs,await api.fetchDailyImdbRatings(inputs));
+            const report=inputs.map(item=>({title:item.title,tmdb:item.id,traktRank:item.rank,imdbId:item._dailyImdbId,rawIMDb:ratings[item._dailyImdbId]?.rawRating??null,imdbVotes:ratings[item._dailyImdbId]?.votes??null,tmdb:item._dailyTmdbRaw??null,trakt:item._dailyTraktRaw??null,community:item._dailyQuality,outlier:api.movieRatingDisagrees(item,ratings[item._dailyImdbId]),...api.dailyMovieScore(item,ratings[item._dailyImdbId])})).sort((a,b)=>b.score-a.score||a.traktRank-b.traktRank);
+            const ranked=api.rankDailyMovies(inputs.map(x=>({...x})),ratings);
+            if(ranked.length!==20||ranked.some((x,i)=>x.title!==report[i].title||x.rank!==i+1))throw Error("Ranking output mismatch");
+            console.log("RANKING_REPORT "+JSON.stringify(report));
+            fs.writeFileSync("movie-ranking.json",JSON.stringify(report,null,2));
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,"# Current movie ranking\n\n| Rank | Movie | Weighted | Raw IMDb | TMDB | Trakt | Source |\n|---:|---|---:|---:|---:|---:|---|\n"+report.map((r,i)=>"| "+(i+1)+" | "+r.title.replace(/\|/g," ")+" | "+r.score.toFixed(3)+" | "+(r.rawIMDb??"—")+" | "+(r.tmdb??"—")+" | "+(r.trakt??"—")+" | "+r.source+" |").join("\n"));
+          };main().catch(e=>{console.error(e.message);process.exitCode=1});
+          JS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rex-movie-ranking-audit
+          path: movie-ranking.json
