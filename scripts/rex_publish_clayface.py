@@ -124,7 +124,7 @@ for path in renderers:
     prefix="if(id&&('|"+packed+"|').indexOf('|'+(kind==='movie'?'m':kind==='tv'?'t':'x')+Number(id).toString(36)+'|')>=0)return 'rex-permanent-"+("regular" if "regular" in path else "oversized")+"-v9:'+kind+':'+id;"
     newfn=fn.replace(marker,prefix+marker,1)
     previous_packed="|".join(("m" if k.startswith("movie:") else "t")+base36(int(k.split(":")[1])) for k in sorted(previous_keys))
-    previous_fn=fn.replace(marker,prefix.replace(packed,previous_packed),1)
+    previous_fn=fn.replace(marker,prefix.replace(packed,previous_packed)+marker,1)
     test="const oldKey=("+previous_fn.replace("function _pkey","function")+"),newKey=("+newfn.replace("function _pkey","function")+");for(const k of "+json.dumps(list(out["overrides"]))+"){const [mediaType,id]=k.split(':');if((oldKey({mediaType,id})!==newKey({mediaType,id}))!=="+json.dumps(sorted(affected))+".includes(k))throw Error('lock migration '+k)}"
     subprocess.run(["node","-e",test],check=True)
     new=old[:a]+newfn+old[b:]
