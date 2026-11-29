@@ -1,0 +1,71 @@
+name: Rex The Body - Unlock and Replace
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rex-body-unlock.yml']
+permissions:
+  contents: read
+concurrency:
+  group: rex-targeted-nine
+  cancel-in-progress: false
+jobs:
+  discover:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        target: ["tv:291507"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m py_compile scripts/rex_targeted_nine_artwork.py scripts/rex_publish_body_unlock.py
+          python -m pip install requests opencv-python-headless==4.12.0.88 numpy==2.2.6
+      - name: Discover distinct verified alternative posters
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          FANART_API_KEY: ${{ secrets.FANART_API_KEY }}
+          TVDB_API_KEY: ${{ secrets.TVDB_API_KEY }}
+          TVDB_PIN: ${{ secrets.TVDB_PIN }}
+          TARGET_KEY: ${{ matrix.target }}
+        run: python scripts/rex_targeted_nine_artwork.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: target-${{ strategy.job-index }}
+          path: target-*.json
+          if-no-files-found: error
+  publish:
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: target-*
+          path: reports
+          merge-multiple: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          python -m pip install requests
+          npm install --no-save --ignore-scripts terser@5.39.0
+      - name: Validate and publish only The Body replacement
+        env:
+          PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN }}
+        run: python scripts/rex_publish_body_unlock.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: body-unlock-result
+          path: result.json
+          if-no-files-found: warn
