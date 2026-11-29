@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/rex-clayface.yml']
+    paths: ['.github/workflows/rex-clayface.yml', 'scripts/rex_publish_clayface.py', 'scripts/rex_discover_clayface.py']
 permissions:
   contents: read
 concurrency:
