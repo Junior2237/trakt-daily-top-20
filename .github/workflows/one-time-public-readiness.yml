@@ -1,0 +1,113 @@
+name: One-time repository public-readiness maintenance
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/one-time-public-readiness.yml']
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: one-time-public-readiness
+  cancel-in-progress: false
+jobs:
+  maintenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check credential scope metadata without exposing secret values
+        env:
+          SECRETS_TOKEN: ${{ secrets.GH_SECRETS_TOKEN }}
+          PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os, urllib.request, urllib.error, json
+          api = "https://api.github.com"
+          def probe(token, path):
+              req = urllib.request.Request(api+path, headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28","User-Agent":"repository-readiness-audit"})
+              try:
+                  with urllib.request.urlopen(req,timeout=20) as r:
+                      return r.status,r.headers.get("X-OAuth-Scopes","")
+              except urllib.error.HTTPError as e:
+                  return e.code,""
+              except Exception:
+                  return 0,""
+          for env, target in [("SECRETS_TOKEN","/repos/Junior2237/trakt-daily-top-20/actions/secrets/public-key"),("PUBLISH_TOKEN","/repos/Junior2237/rex-poster-test/contents/")]:
+              token=os.environ.get(env,"").strip()
+              if not token:
+                  print("SCOPE_AUDIT",env,"missing");continue
+              status,scope=probe(token,"/user")
+              target_status,_=probe(token,target)
+              # Emit only known permission labels, never token material or API bodies.
+              known={"repo","public_repo","repo:status","repo_deployment","repo:invite","security_events","workflow","admin:org","write:org","read:org","admin:repo_hook","write:repo_hook","read:repo_hook","admin:public_key","delete_repo","user","read:user","user:email","gist","notifications","read:packages","write:packages","delete:packages","admin:gpg_key","admin:ssh_signing_key","project","read:project"}
+              parsed={v.strip() for v in scope.split(",") if v.strip()}
+              report={"credential":env,"user_endpoint":status,"target_read_endpoint":target_status,"known_oauth_scopes":sorted(parsed&known),"other_scope_count":len(parsed-known),"scope_verifiable":bool(scope),"write_permissions_verified":False}
+              print("SCOPE_AUDIT",json.dumps(report))
+          PY
+      - name: Remove obsolete completed-run logs and artifacts
+        env:
+          MAINTENANCE_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import os, urllib.request, urllib.error, json, time
+          from datetime import datetime, timezone, timedelta
+          api="https://api.github.com/repos/"+os.environ["REPO"]
+          token=os.environ["MAINTENANCE_TOKEN"]
+          current=int(os.environ["CURRENT_RUN"])
+          def request(path,method="GET"):
+              req=urllib.request.Request(api+path,method=method,headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28","User-Agent":"one-time-readiness-maintenance"})
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as r:
+                      data=r.read()
+                      return r.status,json.loads(data) if data else {}
+              except urllib.error.HTTPError as e:
+                  return e.code,{}
+          def pages(path,key):
+              out=[]
+              for page in range(1,101):
+                  sep="&" if "?" in path else "?"
+                  status,data=request(path+sep+"per_page=100&page="+str(page))
+                  if status!=200:raise RuntimeError("Inventory request failed: "+str(status))
+                  batch=data.get(key,[])
+                  out.extend(batch)
+                  if len(batch)<100:return out
+              raise RuntimeError("Inventory pagination limit reached; no cleanup")
+          runs=pages("/actions/runs","workflow_runs")
+          other_active=[r for r in runs if r["id"]!=current and r["status"]!="completed"]
+          if other_active:
+              print("CLEANUP_BLOCKED active runs",len(other_active))
+              raise SystemExit(1)
+          completed={r["id"]:r for r in runs if r["id"]!=current and r["status"]=="completed"}
+          artifacts=pages("/actions/artifacts","artifacts")
+          # Keep the newest artifact-bearing completed run per workflow, so that
+          # recent diagnostic evidence and potential reruns are not destroyed.
+          latest={}
+          for a in artifacts:
+              rid=(a.get("workflow_run") or {}).get("id")
+              if rid not in completed:continue
+              r=completed[rid];key=r["workflow_id"]
+              if key not in latest or r["created_at"]>completed[latest[key]]["created_at"]:latest[key]=rid
+          retained=set(latest.values())
+          cutoff=datetime.now(timezone.utc)-timedelta(hours=24)
+          def dt(value):return datetime.fromisoformat(value.replace("Z","+00:00"))
+          deleted_logs=0;deleted_artifacts=0;not_found=0;errors=[];preserved=0
+          # Only remove logs for old completed runs. Never delete the run itself.
+          for rid,r in completed.items():
+              if dt(r["created_at"])>=cutoff:
+                  continue
+              status,_=request("/actions/runs/"+str(rid)+"/logs","DELETE")
+              if status==204:deleted_logs+=1
+              elif status==404:not_found+=1
+              else:errors.append({"kind":"logs","id":rid,"status":status})
+          for a in artifacts:
+              rid=(a.get("workflow_run") or {}).get("id")
+              if rid not in completed or rid in retained or dt(a["created_at"])>=cutoff:
+                  preserved+=1;continue
+              status,_=request("/actions/artifacts/"+str(a["id"]),"DELETE")
+              if status==204:deleted_artifacts+=1
+              elif status==404:not_found+=1
+              else:errors.append({"kind":"artifact","id":a["id"],"status":status})
+          print("CLEANUP_RESULT",json.dumps({"completed_runs":len(completed),"logs_deleted":deleted_logs,"artifacts_deleted":deleted_artifacts,"artifacts_preserved":preserved,"not_found":not_found,"errors":errors,"retention_hours":24,"latest_artifact_run_per_workflow_preserved":True}))
+          if errors:raise SystemExit(1)
+          PY
