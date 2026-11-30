@@ -247,17 +247,27 @@ def merge_charts(feeds):
     return merged
 
 assert [r["id"] for r in merge_charts([[{"id":1,"media_type":"movie"},{"id":3,"media_type":"movie"}],[{"id":2,"media_type":"tv"},{"id":1,"media_type":"movie"}]])]==[1,2,3]
-with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-    fetched=list(pool.map(fetch_chart,CHARTS))
-chart_counts={label:len(feed) for label,feed in fetched}
-if any(not count for count in chart_counts.values()):
-    raise RuntimeError("One or more chart feeds are empty; retaining last valid catalog")
-rows=merge_charts([feed for label,feed in fetched])
+# Use the independent rankings snapshot to avoid duplicate chart API work.
+snapshot=get(PROD+"apple_tv_combined_rankings.json")
+if snapshot and snapshot.get("schemaVersion")==1 and snapshot.get("chart")=="tmdb/combined-trending-popular" and snapshot.get("chartRows") and all(snapshot.get("chartCounts",{}).get(label,0)>0 for label,_,_ in CHARTS):
+    rows=snapshot["chartRows"]
+    chart_counts=snapshot["chartCounts"]
+else:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        fetched=list(pool.map(fetch_chart,CHARTS))
+    chart_counts={label:len(feed) for label,feed in fetched}
+    if any(not count for count in chart_counts.values()):
+        raise RuntimeError("One or more chart feeds are empty; retaining last valid catalog")
+    rows=merge_charts([feed for label,feed in fetched])
 print("Combined charts:",chart_counts,"unique candidates:",len(rows),flush=True)
 current=requests.get(API+"/contents/"+FILE,headers=PUB,timeout=25)
 if current.status_code==200:
     old=current.json();sha=old["sha"]
-    previous=json.loads(base64.b64decode(old["content"]))
+    if old.get("content"):
+        previous=json.loads(base64.b64decode(old["content"]))
+    else:
+        blob=get(API+"/git/blobs/"+sha,PUB)
+        previous=json.loads(base64.b64decode(blob["content"]))
 elif current.status_code==404:
     sha=None;previous={"schemaVersion":1,"posters":{}}
 else:current.raise_for_status()
@@ -287,13 +297,16 @@ def needs_audit(row):
 todo=[r for r in rows if needs_audit(r)]
 # Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
 todo.sort(key=lambda r: (not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{})), f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY, f"{r['media_type']}:{r['id']}" in posters))
-todo=todo[:90]
+todo=todo[:16]
+if not todo and previous.get("qualityVersion")==QUALITY_VERSION:
+    print("ARTWORK_UNCHANGED: no eligible pending audits",flush=True)
+    raise SystemExit(0)
 # Publish incremental checkpoints; a long audit must not hide already
 # qualified artwork. Separate catalog means earlier sources remain untouched.
 def publish():
     global sha
     out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"safeZone":list(SAFE_ZONE),"minimumWidth":MIN_W,"minimumHeight":MIN_H,"minimumDetail":MIN_DETAIL,"minimumFineDetail":MIN_FINE_DETAIL,"minimumDetailCoverage":MIN_DETAIL_COVERAGE,"scanPages":SCAN_PAGES,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/combined-trending-popular","chartCounts":chart_counts,"chartRows":rows,"providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
-    payload={"message":"Publish independent Apple TV Ultra HQ artwork checkpoint","content":base64.b64encode((json.dumps(out,indent=2,ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
+    payload={"message":"Publish independent Apple TV Ultra HQ artwork checkpoint","content":base64.b64encode((json.dumps(out,separators=(",",":"),ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
     if sha:payload["sha"]=sha
     r=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=60);r.raise_for_status()
     result=r.json();sha=result["content"]["sha"]
@@ -319,12 +332,15 @@ def revalidate(row):
         return key,result
     return key,old
 
-locked_rows=[row for row in rows if any((posters.get(f"{row['media_type']}:{row['id']}",{}).get(field) or {}).get("path") for field in ("best","native"))]
+locked_rows=[row for row in todo if any((posters.get(f"{row['media_type']}:{row['id']}",{}).get(field) or {}).get("path") for field in ("best","native"))]
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    changed=False
     for key,value in pool.map(revalidate,locked_rows):
-        posters[key]=value
-# Publish revalidated locks before deeper discovery.
-publish()
+        if posters.get(key)!=value:
+            posters[key]=value
+            changed=True
+# Publish revalidated locks only when changed.
+if changed:publish()
 todo=[row for row in todo if needs_audit(row)]
 with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
     futures={pool.submit(audit,row):row for row in todo}
@@ -337,7 +353,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 if hq(prior.get(field)):value[field]=prior[field]
             posters[k]=value
             completed+=1
-            if k==PRIORITY_KEY or completed%8==0 or (compatible(value) and sum(compatible(v) for v in posters.values())==1):
+            if k==PRIORITY_KEY or completed%4==0 or (compatible(value) and sum(compatible(v) for v in posters.values())==1):
                 publish()
         except Exception as e:
             print("Audit/checkpoint error:",type(e).__name__,flush=True)
