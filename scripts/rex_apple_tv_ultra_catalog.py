@@ -12,6 +12,8 @@ SAFE_ZONE=(.06,.08,.94,.64)
 QUALITY_VERSION=4
 MIN_W,MIN_H,MIN_DETAIL=2560,1440,400
 SCAN_PAGES=15
+REJECTED_PATHS={"/tPWnJ7aKux8Jw13xTq9cRA2by4o.jpg"}
+PRIORITY_KEY="movie:1400940"
 HEAD={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
 PUB={"Authorization":"Bearer "+os.environ["PUBLISH_TOKEN"].strip(),"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
 FAN=os.environ.get("FANART_API_KEY","").strip()
@@ -105,6 +107,8 @@ def download(u):
         return im
     raise ValueError("Too many redirects")
 def assess(c,title):
+    path="/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"]
+    if path in REJECTED_PATHS:return None
     im=download(c["url"])
     h,w=im.shape[:2]
     if w<MIN_W or h<MIN_H or abs(w/h-16/9)>=.08:return None
@@ -134,7 +138,7 @@ def assess(c,title):
     if not verified:return None
     gray=cv2.cvtColor(cv2.resize(thumb,(640,360),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2GRAY)
     sharp=float(cv2.Laplacian(gray,cv2.CV_32F).var())
-    if sharp<MIN_DETAIL:return None
+    if sharp<(600 if norm(title)=="clayface" else MIN_DETAIL):return None
     # Real original dimensions, then image detail. Never artificially upscale.
     # Prefer native UHD, then resolution and measured detail.
     score=(2 if w>=3840 and h>=2160 else 0)+math.log2(w*h)+min(1,math.log1p(sharp)/10)
@@ -164,7 +168,7 @@ def audit(row):
             # Probe highest-resolution candidates first; all providers are checked.
             pool=[c for c in candidates if lang_rank(c)>0 and (not c["width"] or c["width"]>=MIN_W) and (not c["height"] or c["height"]>=MIN_H)]
             stats[provider]={"discovered":len(candidates),"checked":0,"verified":0,"status":"not applicable" if provider=="tvmaze" and kind=="movie" else "ok"}
-            for c in pool[:24]:
+            for c in pool[:100 if key==PRIORITY_KEY else 24]:
                 stats[provider]["checked"]+=1
                 try:
                     verified=assess(c,title)
@@ -208,7 +212,7 @@ else:current.raise_for_status()
 posters=previous.get("posters",{})
 # Lock verified artwork independent of the textless registry. Retry unresolved titles.
 def hq(r):
-    return bool(r and r.get("menuSafe") is True and r.get("safeZone")==list(SAFE_ZONE) and r.get("titleCheck")=="ocr-title" and r.get("width",0)>=MIN_W and r.get("height",0)>=MIN_H and abs(r["width"]/r["height"]-16/9)<.08 and r.get("detail",0)>=MIN_DETAIL and r.get("qualityVersion")==QUALITY_VERSION)
+    return bool(r and r.get("path") not in REJECTED_PATHS and r.get("menuSafe") is True and r.get("safeZone")==list(SAFE_ZONE) and r.get("titleCheck")=="ocr-title" and r.get("width",0)>=MIN_W and r.get("height",0)>=MIN_H and abs(r["width"]/r["height"]-16/9)<.08 and r.get("detail",0)>=MIN_DETAIL and r.get("qualityVersion")==QUALITY_VERSION)
 def compatible(entry):
     best=entry.get("best") or {}
     native=entry.get("native") or {}
@@ -220,6 +224,7 @@ def compatible_legacy(entry):
 def needs_audit(row):
     old=posters.get(f"{row['media_type']}:{row['id']}",{})
     if compatible(old):return False
+    if any((old.get(field) or {}).get("path") in REJECTED_PATHS for field in ("best","native")):return True
     try:
         last=datetime.fromisoformat(old.get("checkedAt",""))
         if old.get("qualityVersion")==QUALITY_VERSION and (datetime.now(timezone.utc)-last).total_seconds()<86400:return False
@@ -227,7 +232,7 @@ def needs_audit(row):
     return True
 todo=[r for r in rows if needs_audit(r)]
 # Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
-todo.sort(key=lambda r: not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{})))
+todo.sort(key=lambda r: (f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY,not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{}))))
 todo=todo[:90]
 # Publish incremental checkpoints; a long audit must not hide already
 # qualified artwork. Separate catalog means earlier sources remain untouched.
@@ -252,7 +257,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 if hq(prior.get(field)):value[field]=prior[field]
             posters[k]=value
             completed+=1
-            if completed%8==0 or (compatible(value) and sum(compatible(v) for v in posters.values())==1):
+            if k==PRIORITY_KEY or completed%8==0 or (compatible(value) and sum(compatible(v) for v in posters.values())==1):
                 publish()
         except Exception as e:
             print("Audit/checkpoint error:",type(e).__name__,flush=True)
