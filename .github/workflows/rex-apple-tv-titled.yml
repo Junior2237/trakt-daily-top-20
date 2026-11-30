@@ -1,0 +1,35 @@
+name: Rex Apple TV Titled Artwork Catalog
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rex-apple-tv-titled.yml','scripts/rex_apple_tv_titled_catalog.py']
+  schedule:
+    - cron: '17 */6 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: rex-apple-tv-titled
+  cancel-in-progress: false
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m py_compile scripts/rex_apple_tv_titled_catalog.py
+          python -m pip install requests opencv-python-headless==4.12.0.88 numpy==2.2.6
+          sudo apt-get update -qq
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-eng
+      - name: Discover and publish titled posters independently
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          FANART_API_KEY: ${{ secrets.FANART_API_KEY }}
+          TVDB_API_KEY: ${{ secrets.TVDB_API_KEY }}
+          TVDB_PIN: ${{ secrets.TVDB_PIN }}
+          PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN }}
+        run: python scripts/rex_apple_tv_titled_catalog.py
