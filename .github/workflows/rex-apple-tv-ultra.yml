@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths: ['.github/workflows/rex-apple-tv-ultra.yml','scripts/rex_apple_tv_ultra_catalog.py']
   schedule:
-    - cron: '23 */6 * * *'
+    - cron: '2-57/5 * * * *'
 permissions:
   contents: read
 concurrency:
@@ -14,7 +14,7 @@ concurrency:
 jobs:
   catalog:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
