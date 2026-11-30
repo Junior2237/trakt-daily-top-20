@@ -143,6 +143,12 @@ def assess(c,title):
     cropped=im[oy:oy+ch,ox:ox+cw]
     scale=min(1,1800/cw)
     thumb=cv2.resize(cropped,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA) if scale<1 else cropped
+    gray=cv2.cvtColor(cv2.resize(thumb,(640,360),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2GRAY)
+    sharp=float(cv2.Laplacian(gray,cv2.CV_32F).var())
+    if sharp<MIN_DETAIL:return None
+    fine,coverage=fine_detail(cropped)
+    if fine<MIN_FINE_DETAIL or coverage<MIN_DETAIL_COVERAGE:return None
+    # OCR only sharp, high-detail images, avoiding expensive OCR on rejects.
     # OCR both sparse poster lettering and connected text. Confirm title, not just any text.
     # Confirm the title survives the TV safe area, rather than only appearing near a clipped edge.
     th,tw=thumb.shape[:2]
@@ -156,16 +162,11 @@ def assess(c,title):
     target=norm(title)
     if not target:return None
     for mode in ("11","6"):
-        r=subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm",mode],input=buf.tobytes(),capture_output=True,timeout=20)
+        r=subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm",mode],input=buf.tobytes(),capture_output=True,timeout=20,env={**os.environ,"OMP_THREAD_LIMIT":"1"})
         if r.returncode==0 and re.search(r"\b"+re.escape(target)+r"\b",norm(r.stdout.decode("utf-8","replace"))):
             verified=True
             break
     if not verified:return None
-    gray=cv2.cvtColor(cv2.resize(thumb,(640,360),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2GRAY)
-    sharp=float(cv2.Laplacian(gray,cv2.CV_32F).var())
-    if sharp<MIN_DETAIL:return None
-    fine,coverage=fine_detail(cropped)
-    if fine<MIN_FINE_DETAIL or coverage<MIN_DETAIL_COVERAGE:return None
     # Real original dimensions, then image detail. Never artificially upscale.
     # Prefer native UHD, then resolution and measured detail.
     score=2*min(fine/3,2)+2*coverage+min(math.log1p(sharp)/7,2)+.10*math.log2(w*h)
@@ -176,14 +177,15 @@ def audit(row):
     kind,ident=row["media_type"],row["id"];title=row.get("title") or row.get("name") or ""
     key=f"{kind}:{ident}"
     ids=get(f"{TMDB}/{kind}/{ident}/external_ids",HEAD) or {}
-    results=[];stats={};native=None
+    results=[];stats={};native=None;seen_urls=set()
     # Recheck previous high-resolution artwork before exploring alternatives.
     old=LEGACY.get(key,{})
     for field in ("best","native"):
         prev=old.get(field) or {}
         p=prev.get("path","");provider=prev.get("provider")
         url="https://image.tmdb.org/t/p/original"+p if p.startswith("/") else p
-        if provider in HOSTS and safe_url(url,provider):
+        if provider in HOSTS and safe_url(url,provider) and url not in seen_urls:
+            seen_urls.add(url)
             try:
                 verified=assess({"url":url,"provider":provider},title)
                 if verified and not any(x["path"]==verified["path"] for x in results):results.append(verified)
@@ -196,6 +198,8 @@ def audit(row):
             pool=[c for c in candidates if lang_rank(c)>0 and (not c["width"] or c["width"]>=MIN_W) and (not c["height"] or c["height"]>=MIN_H)]
             stats[provider]={"discovered":len(candidates),"checked":0,"verified":0,"status":"not applicable" if provider=="tvmaze" and kind=="movie" else "ok"}
             for c in pool[:100 if key==PRIORITY_KEY else 24]:
+                if c["url"] in seen_urls:continue
+                seen_urls.add(c["url"])
                 stats[provider]["checked"]+=1
                 try:
                     verified=assess(c,title)
