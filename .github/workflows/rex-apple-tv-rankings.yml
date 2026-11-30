@@ -1,0 +1,30 @@
+name: Rex Apple TV Combined Rankings
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rex-apple-tv-rankings.yml','scripts/rex_apple_tv_rankings.py']
+  schedule:
+    - cron: '*/5 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: rex-apple-tv-rankings
+  cancel-in-progress: false
+jobs:
+  rankings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m py_compile scripts/rex_apple_tv_rankings.py
+          python -m pip install requests
+      - name: Publish ranked membership only
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN }}
+        run: python scripts/rex_apple_tv_rankings.py
