@@ -1,0 +1,121 @@
+name: One-time retained logs and artifacts security audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/one-time-retained-data-audit.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: one-time-retained-data-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Read-only scan of all retained workflow archives
+        env:
+          AUDIT_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import os,re,json,io,zipfile,urllib.request,urllib.error,concurrent.futures,collections,hashlib
+          api="https://api.github.com/repos/"+os.environ["REPO"]
+          token=os.environ["AUDIT_TOKEN"]
+          current=int(os.environ["CURRENT_RUN"])
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28","User-Agent":"retained-data-security-audit"}
+          def get(path,archive=False):
+              req=urllib.request.Request(api+path,headers=headers)
+              try:
+                  with opener.open(req,timeout=60) as r:return r.status,r.read(160*1024*1024+1)
+              except urllib.error.HTTPError as e:
+                  if e.code in (301,302,303,307,308) and archive:
+                      # Signed storage URLs must never receive GitHub authorization.
+                      u=e.headers.get("Location","")
+                      if not u.startswith("https://"):return 400,b""
+                      try:
+                          with urllib.request.urlopen(urllib.request.Request(u,headers={"User-Agent":"retained-data-security-audit"}),timeout=90) as r:return r.status,r.read(160*1024*1024+1)
+                      except urllib.error.HTTPError as sub:return sub.code,b""
+                  return e.code,b""
+          def pages(path,key):
+              out=[]
+              for p in range(1,101):
+                  sep="&" if "?" in path else "?"
+                  status,raw=get(path+sep+"per_page=100&page="+str(p))
+                  if status!=200:raise RuntimeError("Inventory request failed: "+str(status))
+                  batch=json.loads(raw).get(key,[])
+                  out.extend(batch)
+                  if len(batch)<100:return out
+              raise RuntimeError("Inventory pagination limit")
+          rules={
+              "github_token":re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{35,})\b"),
+              "jwt":re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{12,}\b"),
+              "private_key":re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----"),
+              "aws_key":re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+              "credential_url":re.compile(r"[?&](?:api_key|access_token|client_secret|token|password|apikey)=[A-Za-z0-9_%.-]{16,}",re.I),
+              "credential_literal":re.compile(r"""(?:api[_-]?key|client[_-]?(?:id|secret)|access[_-]?token|refresh[_-]?token|password|passwd|authorization|bearer|publish[_-]?token|token|secret)["']?\s*[:=]\s*["']?([A-Za-z0-9_./-]{20,})""",re.I),
+              "email":re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",re.I),
+              "authorization_header":re.compile(r"\bBearer\s+([A-Za-z0-9._~-]{24,})",re.I),
+          }
+          def scan(s):
+              counts=collections.Counter()
+              for name,rule in rules.items():
+                  for m in rule.finditer(s):
+                      if name=="credential_literal":
+                          v=m.group(1)
+                          if re.match(r"^(https|application|authorization_code|github|REPLACE|YOUR_|secrets\.|os\.|process\.|token_type|[0-9]+$)",v,re.I):continue
+                      if name=="email":
+                          value=m.group(0).lower()
+                          if value.endswith(("@users.noreply.github.com","@github.com","@example.com","@example.org","@localhost")) or "evil.example" in value:continue
+                      counts[name]+=1
+              return counts
+          # Archives are scanned in memory; contents and match values are never printed.
+          # Binary images and model files receive inventory checks only, not OCR or binary analysis.
+          binary_ext={".jpg",".jpeg",".png",".webp",".gif",".onnx",".ico",".mp4",".pdf",".woff",".woff2"}
+          def inspect(task):
+              kind,ident=task
+              path=f"/actions/runs/{ident}/logs" if kind=="log" else f"/actions/artifacts/{ident}/zip"
+              try:
+                  status,raw=get(path,True)
+                  if kind=="log" and status in (404,410):return {"kind":kind,"id":ident,"status":"absent"}
+                  if status!=200:return {"kind":kind,"id":ident,"status":"unreadable","http":status}
+                  if len(raw)>160*1024*1024:return {"kind":kind,"id":ident,"status":"oversized"}
+                  counts=collections.Counter();files=0;binary=0;unknown=0;skipped=0;matches=[]
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      for entry in z.infolist():
+                          if entry.is_dir():continue
+                          files+=1
+                          if entry.file_size>50*1024*1024:skipped+=1;continue
+                          suffix=os.path.splitext(entry.filename.lower())[1]
+                          if suffix in binary_ext:binary+=1;continue
+                          data=z.read(entry)
+                          try:s=data.decode("utf-8")
+                          except UnicodeDecodeError:unknown+=1;continue
+                          if "\x00" in s:unknown+=1;continue
+                          c=scan(s)
+                          if c:
+                              counts.update(c)
+                              # Stable opaque file identifiers instead of potentially sensitive paths.
+                              matches.append({"file_hash":hashlib.sha256(entry.filename.encode()).hexdigest()[:12],"types":dict(c)})
+                  return {"kind":kind,"id":ident,"status":"scanned","files":files,"binary_inventory_only":binary,"unknown_binary":unknown,"oversized_files":skipped,"matches":dict(counts),"matched_files":matches}
+              except Exception as e:return {"kind":kind,"id":ident,"status":"error","error_type":type(e).__name__}
+          runs=pages("/actions/runs","workflow_runs")
+          artifacts=pages("/actions/artifacts","artifacts")
+          active=[r for r in runs if r["id"]!=current and r["status"]!="completed"]
+          tasks=[("log",r["id"]) for r in runs if r["id"]!=current and r["status"]=="completed"]+[("artifact",a["id"]) for a in artifacts if not a.get("expired",False)]
+          print("AUDIT_INVENTORY",json.dumps({"runs":len(runs),"artifacts":len(artifacts),"expired_artifacts":sum(a.get("expired",False) for a in artifacts),"active_other_runs":len(active),"archives_requested":len(tasks)}),flush=True)
+          totals=collections.Counter();findings=collections.Counter()
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+              for result in pool.map(inspect,tasks):
+                  totals[result["kind"]+"_"+result["status"]]+=1
+                  for key in ("files","binary_inventory_only","unknown_binary","oversized_files"):totals[key]+=result.get(key,0)
+                  findings.update(result.get("matches",{}))
+                  if result.get("matches") or result["status"] not in ("scanned","absent") or result.get("unknown_binary") or result.get("oversized_files"):
+                      print("AUDIT_REVIEW",json.dumps(result),flush=True)
+          print("AUDIT_RESULT",json.dumps({"counts":dict(totals),"findings":dict(findings),"active_other_runs":len(active),"text_only":True,"no_changes":True}),flush=True)
+          PY
