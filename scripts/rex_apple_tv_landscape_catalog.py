@@ -33,7 +33,7 @@ def candidate(provider,url,language=None,width=0,height=0,votes=0):
     if not safe_url(url,provider):return None
     return {"provider":provider,"url":url,"language":language,"width":int(width or 0),"height":int(height or 0),"votes":float(votes or 0)}
 def tmdb_gallery(kind,ident):
-    data=get(f"{TMDB}/{kind}/{ident}/images",HEAD) or {}
+    data=get(f"{TMDB}/{kind}/{ident}/images",HEAD,{"include_image_language":"en,null"}) or {}
     return [candidate("tmdb","https://image.tmdb.org/t/p/original"+p["file_path"],p.get("iso_639_1"),p.get("width"),p.get("height"),p.get("vote_average")) for p in data.get("backdrops",[]) if p.get("file_path") and p.get("iso_639_1") in ("en",None)]
 def maze_gallery(kind,ids):
     if kind!="tv":return []
@@ -103,7 +103,7 @@ def download(u):
 def assess(c,title):
     im=download(c["url"])
     h,w=im.shape[:2]
-    if w<1280 or h<720 or abs(w/h-16/9)>=.08:return None
+    if w<1920 or h<1080 or abs(w/h-16/9)>=.08:return None
     scale=min(1,1800/w)
     thumb=cv2.resize(im,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA) if scale<1 else im
     # OCR both sparse poster lettering and connected text. Confirm title, not just any text.
@@ -120,6 +120,7 @@ def assess(c,title):
     if not matches_title(text,title):return None
     gray=cv2.cvtColor(cv2.resize(thumb,(640,360),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2GRAY)
     sharp=float(cv2.Laplacian(gray,cv2.CV_32F).var())
+    if sharp<250:return None
     # Real original dimensions, then image detail. Never artificially upscale.
     score=math.log2(w*h)+min(1,math.log1p(sharp)/10)
     return {"path":"/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"],"provider":c["provider"],"width":w,"height":h,"titleCheck":"ocr-title","score":round(score,4),"detail":round(sharp,2)}
@@ -137,7 +138,7 @@ def audit(row):
             # Probe highest-resolution candidates first; all providers are checked.
             pool=[c for c in candidates if lang_rank(c)>0]
             stats[provider]={"discovered":len(candidates),"checked":0,"verified":0,"status":"not applicable" if provider=="tvmaze" and kind=="movie" else "ok"}
-            for c in pool[:8]:
+            for c in pool[:16]:
                 stats[provider]["checked"]+=1
                 try:
                     verified=assess(c,title)
@@ -158,17 +159,16 @@ if TVDB:
         r=requests.post("https://api4.thetvdb.com/v4/login",json=data,timeout=25);r.raise_for_status()
         TVDB_HEADERS={"Authorization":"Bearer "+r.json()["data"]["token"],"Accept":"application/json"}
     except Exception:print("TVDB login unavailable",flush=True)
-face=get(PROD+"face_safe_posters.json") or {}
-# Same chart, same source page ceiling. Scan only verified entries that can be accepted by the existing chart.
+# Independent HQ chart: never restrict eligibility to the textless artwork catalog.
 rows=[];seen=set()
-for page in range(1,6):
+for page in range(1,11):
     data=get(TMDB+"/trending/all/day",HEAD,{"language":"en-US","page":page}) or {}
     for row in data.get("results",[]):
         if row.get("media_type") not in ("movie","tv") or not row.get("id"):continue
         key=f"{row['media_type']}:{row['id']}"
-        if key in seen or key not in face.get("overrides",{}):continue
+        if key in seen:continue
         seen.add(key);rows.append(row)
-    if page>=data.get("total_pages",5):break
+    if page>=data.get("total_pages",10):break
 current=requests.get(API+"/contents/"+FILE,headers=PUB,timeout=25)
 if current.status_code==200:
     old=current.json();sha=old["sha"]
@@ -178,14 +178,33 @@ elif current.status_code==404:
 else:current.raise_for_status()
 posters=previous.get("posters",{})
 # Lock verified artwork independent of the textless registry. Retry unresolved titles.
-todo=[r for r in rows if not posters.get(f"{r['media_type']}:{r['id']}",{}).get("best")]
+def hq(r):
+    return bool(r and r.get("titleCheck")=="ocr-title" and r.get("width",0)>=1920 and r.get("height",0)>=1080 and abs(r["width"]/r["height"]-16/9)<.08 and r.get("detail",0)>=250)
+def compatible(entry):
+    best=entry.get("best") or {}
+    native=entry.get("native") or {}
+    return (hq(best) and best.get("provider")=="tmdb") or (hq(native) and native.get("provider")=="tmdb")
+def needs_audit(row):
+    old=posters.get(f"{row['media_type']}:{row['id']}",{})
+    if compatible(old):return False
+    try:
+        last=datetime.fromisoformat(old.get("checkedAt",""))
+        if old.get("qualityVersion")==2 and (datetime.now(timezone.utc)-last).total_seconds()<86400:return False
+    except (ValueError,TypeError):pass
+    return True
+todo=[r for r in rows if needs_audit(r)][:48]
 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
     futures={pool.submit(audit,row):row for row in todo}
     for f in concurrent.futures.as_completed(futures):
         try:
-            k,value=f.result();posters[k]=value
+            k,value=f.result()
+            value["qualityVersion"]=2
+            prior=posters.get(k,{})
+            for field in ("best","native"):
+                if hq(prior.get(field)) and (not hq(value.get(field)) or prior[field].get("score",0)>value[field].get("score",0)):value[field]=prior[field]
+            posters[k]=value
         except Exception as e:print("Title audit failed:",type(e).__name__,flush=True)
-out={"schemaVersion":1,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/trending/all/day","providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
+out={"schemaVersion":1,"qualityVersion":2,"minimumWidth":1920,"minimumHeight":1080,"minimumDetail":250,"scanPages":10,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/trending/all/day","providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
 payload={"message":"Refresh independent Apple TV 16:9 titled landscape catalog","content":base64.b64encode((json.dumps(out,indent=2,ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
 if sha:payload["sha"]=sha
 r=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=60);r.raise_for_status()
