@@ -9,8 +9,10 @@ PROD="https://raw.githubusercontent.com/Junior2237/rex-poster-test/refs/heads/ma
 API="https://api.github.com/repos/Junior2237/rex-poster-test"
 FILE="apple_tv_ultra_landscapes.json"
 SAFE_ZONE=(.06,.08,.94,.64)
-QUALITY_VERSION=4
-MIN_W,MIN_H,MIN_DETAIL=2560,1440,400
+QUALITY_VERSION=5
+MIN_W,MIN_H,MIN_DETAIL=3840,2160,800
+MIN_FINE_DETAIL=0.95
+MIN_DETAIL_COVERAGE=0.25
 SCAN_PAGES=15
 CHARTS=(("trending-movies","trending/movie/day","movie"),("trending-tv","trending/tv/day","tv"),("popular-movies","movie/popular","movie"),("popular-tv","tv/popular","tv"))
 REJECTED_PATHS={"/tPWnJ7aKux8Jw13xTq9cRA2by4o.jpg"}
@@ -107,6 +109,28 @@ def download(u):
         if im is None:raise ValueError("Decode failed")
         return im
     raise ValueError("Too many redirects")
+def fine_detail(im):
+    # Evaluate actual image detail at 1920x1080, rather than a small thumbnail.
+    gray=cv2.cvtColor(cv2.resize(im,(1920,1080),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2GRAY).astype(np.float32)
+    smooth=cv2.GaussianBlur(gray,(3,3),.65)
+    low=cv2.GaussianBlur(smooth,(0,0),1.5)
+    fine=np.abs(smooth-low)
+    gx=cv2.Sobel(smooth,cv2.CV_32F,1,0,ksize=3)/8
+    gy=cv2.Sobel(smooth,cv2.CV_32F,0,1,ksize=3)/8
+    grad=np.sqrt(gx*gx+gy*gy)
+    patches=[]
+    for y in range(0,1080,180):
+        for x in range(0,1920,240):
+            p=gray[y:y+180,x:x+240]
+            if float(p.std())<8:continue
+            f=float(np.mean(fine[y:y+180,x:x+240]))
+            g=float(np.mean(grad[y:y+180,x:x+240]))
+            patches.append((f,g))
+    if len(patches)<6:return 0.,0.
+    detail=float(np.median([f for f,g in patches]))
+    coverage=sum(f>=MIN_FINE_DETAIL and g>=2 for f,g in patches)/len(patches)
+    return detail,coverage
+
 def assess(c,title):
     path="/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"]
     if path in REJECTED_PATHS:return None
@@ -139,11 +163,13 @@ def assess(c,title):
     if not verified:return None
     gray=cv2.cvtColor(cv2.resize(thumb,(640,360),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2GRAY)
     sharp=float(cv2.Laplacian(gray,cv2.CV_32F).var())
-    if sharp<(600 if norm(title)=="clayface" else MIN_DETAIL):return None
+    if sharp<MIN_DETAIL:return None
+    fine,coverage=fine_detail(cropped)
+    if fine<MIN_FINE_DETAIL or coverage<MIN_DETAIL_COVERAGE:return None
     # Real original dimensions, then image detail. Never artificially upscale.
     # Prefer native UHD, then resolution and measured detail.
-    score=(2 if w>=3840 and h>=2160 else 0)+math.log2(w*h)+min(1,math.log1p(sharp)/10)
-    return {"path":"/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"],"provider":c["provider"],"width":w,"height":h,"titleCheck":"ocr-title","menuSafe":True,"safeZone":list(SAFE_ZONE),"qualityVersion":QUALITY_VERSION,"score":round(score,4),"detail":round(sharp,2)}
+    score=2*min(fine/3,2)+2*coverage+min(math.log1p(sharp)/7,2)+.10*math.log2(w*h)
+    return {"path":"/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"],"provider":c["provider"],"width":w,"height":h,"titleCheck":"ocr-title","menuSafe":True,"safeZone":list(SAFE_ZONE),"qualityVersion":QUALITY_VERSION,"score":round(score,4),"detail":round(sharp,2),"fineDetail":round(fine,4),"detailCoverage":round(coverage,4)}
 def lang_rank(c):
     return 2 if c.get("language") in ("en","eng") else 1 if c.get("language") in (None,"","00","null") else 0
 def audit(row):
@@ -236,9 +262,11 @@ elif current.status_code==404:
     sha=None;previous={"schemaVersion":1,"posters":{}}
 else:current.raise_for_status()
 posters=previous.get("posters",{})
+for key,value in posters.items():
+    if value.get("native") or value.get("best"):LEGACY[key]=value
 # Lock verified artwork independent of the textless registry. Retry unresolved titles.
 def hq(r):
-    return bool(r and r.get("path") not in REJECTED_PATHS and r.get("menuSafe") is True and r.get("safeZone")==list(SAFE_ZONE) and r.get("titleCheck")=="ocr-title" and r.get("width",0)>=MIN_W and r.get("height",0)>=MIN_H and abs(r["width"]/r["height"]-16/9)<.08 and r.get("detail",0)>=MIN_DETAIL and r.get("qualityVersion")==QUALITY_VERSION)
+    return bool(r and r.get("path") not in REJECTED_PATHS and r.get("menuSafe") is True and r.get("safeZone")==list(SAFE_ZONE) and r.get("titleCheck")=="ocr-title" and r.get("width",0)>=MIN_W and r.get("height",0)>=MIN_H and abs(r["width"]/r["height"]-16/9)<.08 and r.get("detail",0)>=MIN_DETAIL and r.get("qualityVersion")==QUALITY_VERSION and r.get("fineDetail",0)>=MIN_FINE_DETAIL and r.get("detailCoverage",0)>=MIN_DETAIL_COVERAGE)
 def compatible(entry):
     best=entry.get("best") or {}
     native=entry.get("native") or {}
@@ -258,13 +286,13 @@ def needs_audit(row):
     return True
 todo=[r for r in rows if needs_audit(r)]
 # Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
-todo.sort(key=lambda r: (f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY, f"{r['media_type']}:{r['id']}" in posters,not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{}))))
+todo.sort(key=lambda r: (not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{})), f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY, f"{r['media_type']}:{r['id']}" in posters))
 todo=todo[:90]
 # Publish incremental checkpoints; a long audit must not hide already
 # qualified artwork. Separate catalog means earlier sources remain untouched.
 def publish():
     global sha
-    out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"safeZone":list(SAFE_ZONE),"minimumWidth":MIN_W,"minimumHeight":MIN_H,"minimumDetail":MIN_DETAIL,"scanPages":SCAN_PAGES,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/combined-trending-popular","chartCounts":chart_counts,"chartRows":rows,"providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
+    out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"safeZone":list(SAFE_ZONE),"minimumWidth":MIN_W,"minimumHeight":MIN_H,"minimumDetail":MIN_DETAIL,"minimumFineDetail":MIN_FINE_DETAIL,"minimumDetailCoverage":MIN_DETAIL_COVERAGE,"scanPages":SCAN_PAGES,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/combined-trending-popular","chartCounts":chart_counts,"chartRows":rows,"providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
     payload={"message":"Publish independent Apple TV Ultra HQ artwork checkpoint","content":base64.b64encode((json.dumps(out,indent=2,ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
     if sha:payload["sha"]=sha
     r=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=60);r.raise_for_status()
@@ -272,8 +300,32 @@ def publish():
     print("Published Ultra HQ checkpoint:",result["commit"]["sha"],"compatible:",sum(compatible(v) for v in posters.values()),flush=True)
 
 completed=0
-# Publish the combined membership immediately using existing locked artwork.
+def revalidate(row):
+    key=f"{row['media_type']}:{row['id']}"
+    old=posters.get(key,{})
+    if compatible(old):return key,old
+    result=dict(old)
+    for field in ("best","native"):
+        prior=old.get(field) or {}
+        path=prior.get("path","");provider=prior.get("provider")
+        url="https://image.tmdb.org/t/p/original"+path if path.startswith("/") else path
+        result[field]=None
+        if provider in HOSTS and safe_url(url,provider):
+            try:result[field]=assess({"url":url,"provider":provider},row["title"])
+            except Exception:pass
+    if compatible(result):
+        result["qualityVersion"]=QUALITY_VERSION
+        result["checkedAt"]=datetime.now(timezone.utc).isoformat()
+        return key,result
+    return key,old
+
+locked_rows=[row for row in rows if any((posters.get(f"{row['media_type']}:{row['id']}",{}).get(field) or {}).get("path") for field in ("best","native"))]
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    for key,value in pool.map(revalidate,locked_rows):
+        posters[key]=value
+# Publish revalidated locks before deeper discovery.
 publish()
+todo=[row for row in todo if needs_audit(row)]
 with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
     futures={pool.submit(audit,row):row for row in todo}
     for f in concurrent.futures.as_completed(futures):
