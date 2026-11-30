@@ -12,6 +12,7 @@ SAFE_ZONE=(.06,.08,.94,.64)
 QUALITY_VERSION=4
 MIN_W,MIN_H,MIN_DETAIL=2560,1440,400
 SCAN_PAGES=15
+CHARTS=(("trending-movies","trending/movie/day","movie"),("trending-tv","trending/tv/day","tv"),("popular-movies","movie/popular","movie"),("popular-tv","tv/popular","tv"))
 REJECTED_PATHS={"/tPWnJ7aKux8Jw13xTq9cRA2by4o.jpg"}
 PRIORITY_KEY="movie:1400940"
 HEAD={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
@@ -192,16 +193,41 @@ if TVDB:
 LEGACY=(get(PROD+"apple_tv_titled_landscapes.json") or {}).get("posters",{})
 for key,value in (get(PROD+"apple_tv_menu_safe_landscapes.json") or {}).get("posters",{}).items():
     if value.get("native") or value.get("best"):LEGACY[key]=value
-# Independent HQ chart: never restrict eligibility to the textless artwork catalog.
-rows=[];seen=set()
-for page in range(1,SCAN_PAGES+1):
-    data=get(TMDB+"/trending/all/day",HEAD,{"language":"en-US","page":page}) or {}
-    for row in data.get("results",[]):
-        if row.get("media_type") not in ("movie","tv") or not row.get("id"):continue
-        key=f"{row['media_type']}:{row['id']}"
-        if key in seen:continue
-        seen.add(key);rows.append(row)
-    if page>=data.get("total_pages",SCAN_PAGES):break
+# Four independent ranked charts. Interleave rank positions rather than comparing
+# trending and popularity scores, which measure different things.
+def fetch_chart(spec):
+    label,endpoint,kind=spec
+    rows=[];seen=set()
+    for page in range(1,SCAN_PAGES+1):
+        data=get(TMDB+"/"+endpoint,HEAD,{"language":"en-US","page":page}) or {}
+        items=data.get("results",[])
+        if not items:break
+        for row in items:
+            ident=row.get("id")
+            if not isinstance(ident,int) or ident<=0 or ident in seen:continue
+            seen.add(ident)
+            rows.append({"id":ident,"media_type":kind,"title":row.get("title") or row.get("name") or "Untitled","release_date":row.get("release_date") or row.get("first_air_date") or "","chart":label,"chartRank":len(rows)+1})
+        if page>=data.get("total_pages",SCAN_PAGES):break
+    return label,rows
+
+def merge_charts(feeds):
+    merged=[];seen=set()
+    for i in range(max((len(x) for x in feeds),default=0)):
+        for feed in feeds:
+            if i>=len(feed):continue
+            row=feed[i];key=f"{row['media_type']}:{row['id']}"
+            if key in seen:continue
+            seen.add(key);merged.append(row)
+    return merged
+
+assert [r["id"] for r in merge_charts([[{"id":1,"media_type":"movie"},{"id":3,"media_type":"movie"}],[{"id":2,"media_type":"tv"},{"id":1,"media_type":"movie"}]])]==[1,2,3]
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    fetched=list(pool.map(fetch_chart,CHARTS))
+chart_counts={label:len(feed) for label,feed in fetched}
+if any(not count for count in chart_counts.values()):
+    raise RuntimeError("One or more chart feeds are empty; retaining last valid catalog")
+rows=merge_charts([feed for label,feed in fetched])
+print("Combined charts:",chart_counts,"unique candidates:",len(rows),flush=True)
 current=requests.get(API+"/contents/"+FILE,headers=PUB,timeout=25)
 if current.status_code==200:
     old=current.json();sha=old["sha"]
@@ -232,13 +258,13 @@ def needs_audit(row):
     return True
 todo=[r for r in rows if needs_audit(r)]
 # Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
-todo.sort(key=lambda r: (f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY,not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{}))))
+todo.sort(key=lambda r: (f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY, f"{r['media_type']}:{r['id']}" in posters,not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{}))))
 todo=todo[:90]
 # Publish incremental checkpoints; a long audit must not hide already
 # qualified artwork. Separate catalog means earlier sources remain untouched.
 def publish():
     global sha
-    out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"safeZone":list(SAFE_ZONE),"minimumWidth":MIN_W,"minimumHeight":MIN_H,"minimumDetail":MIN_DETAIL,"scanPages":SCAN_PAGES,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/trending/all/day","providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
+    out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"safeZone":list(SAFE_ZONE),"minimumWidth":MIN_W,"minimumHeight":MIN_H,"minimumDetail":MIN_DETAIL,"scanPages":SCAN_PAGES,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/combined-trending-popular","chartCounts":chart_counts,"chartRows":rows,"providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
     payload={"message":"Publish independent Apple TV Ultra HQ artwork checkpoint","content":base64.b64encode((json.dumps(out,indent=2,ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
     if sha:payload["sha"]=sha
     r=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=60);r.raise_for_status()
@@ -246,6 +272,8 @@ def publish():
     print("Published Ultra HQ checkpoint:",result["commit"]["sha"],"compatible:",sum(compatible(v) for v in posters.values()),flush=True)
 
 completed=0
+# Publish the combined membership immediately using existing locked artwork.
+publish()
 with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
     futures={pool.submit(audit,row):row for row in todo}
     for f in concurrent.futures.as_completed(futures):
