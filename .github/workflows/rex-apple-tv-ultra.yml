@@ -6,6 +6,10 @@ on:
     paths: ['.github/workflows/rex-apple-tv-ultra.yml','scripts/rex_apple_tv_ultra_catalog.py']
   schedule:
     - cron: '3-58/5 * * * *'
+  workflow_run:
+    workflows: ['Rex Apple TV Combined Rankings', 'Rex Face-Safe Posters']
+    types: [completed]
+    branches: [main]
 permissions:
   contents: read
 concurrency:
@@ -13,10 +17,14 @@ concurrency:
   cancel-in-progress: false
 jobs:
   catalog:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'schedule')
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -32,4 +40,28 @@ jobs:
           TVDB_API_KEY: ${{ secrets.TVDB_API_KEY }}
           TVDB_PIN: ${{ secrets.TVDB_PIN }}
           PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN }}
-        run: python scripts/rex_apple_tv_ultra_catalog.py
+        run: |
+          set -euo pipefail
+          # Bound the catch-up work but do not depend on a new cron event
+          # for every batch. Each batch preserves the published checkpoints.
+          deadline=$((SECONDS + 4500))
+          for batch in $(seq 1 18); do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "BACKFILL_TIME_LIMIT reached"
+              break
+            fi
+            echo "BACKFILL_BATCH $batch of 18"
+            output=$(mktemp)
+            python -u scripts/rex_apple_tv_ultra_catalog.py | tee "$output"
+            if grep -q '^ARTWORK_UNCHANGED:' "$output"; then
+              rm -f "$output"
+              echo "BACKFILL_COMPLETE no pending titles"
+              break
+            fi
+            if ! grep -q '^Published Ultra HQ checkpoint:' "$output"; then
+              rm -f "$output"
+              echo "BACKFILL_STOP no checkpoint published"
+              break
+            fi
+            rm -f "$output"
+          done
