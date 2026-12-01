@@ -14,6 +14,8 @@ MIN_W,MIN_H,MIN_DETAIL=3840,2160,800
 MIN_FINE_DETAIL=0.95
 MIN_DETAIL_COVERAGE=0.25
 SCAN_PAGES=15
+AUDIT_BATCH_SIZE=48
+AUDIT_WORKERS=8
 CHARTS=(("trending-movies","trending/movie/day","movie"),("trending-tv","trending/tv/day","tv"),("popular-movies","movie/popular","movie"),("popular-tv","tv/popular","tv"))
 REJECTED_PATHS={"/tPWnJ7aKux8Jw13xTq9cRA2by4o.jpg"}
 PRIORITY_KEY="movie:1400940"
@@ -71,11 +73,11 @@ def tvdb_gallery(kind,ids):
     if not remote and ids.get("imdb_id"):
         data=get("https://api4.thetvdb.com/v4/search/remoteid/"+ids["imdb_id"],TVDB_HEADERS) or {}
         entity="series" if kind=="tv" else "movie"
-        found={r[entity]["id"] for r in data.get("data",[]) if isinstance(r.get(entity),dict) and r[entity].get("id")}
+        found={r[entity]["id"] for r in (data.get("data") or []) if isinstance(r,dict) and isinstance(r.get(entity),dict) and r[entity].get("id")}
         if len(found)==1:remote=next(iter(found))
     if not remote:return []
     data=get(f"https://api4.thetvdb.com/v4/{'series' if kind=='tv' else 'movies'}/{remote}/extended",TVDB_HEADERS) or {}
-    return [candidate("tvdb",p.get("image"),p.get("language"),p.get("width"),p.get("height"),p.get("score")) for p in (data.get("data") or {}).get("artworks",[]) if not p.get("width") or not p.get("height") or abs(float(p["width"])/float(p["height"])-16/9)<.08]
+    return [candidate("tvdb",p.get("image"),p.get("language"),p.get("width"),p.get("height"),p.get("score")) for p in ((data.get("data") or {}).get("artworks") or []) if not p.get("width") or not p.get("height") or abs(float(p["width"])/float(p["height"])-16/9)<.08]
 def norm(s):
     return " ".join(re.findall(r"[a-z0-9]+",unicodedata.normalize("NFKD",str(s)).encode("ascii","ignore").decode().lower()))
 def matches_title(text,title):
@@ -301,7 +303,8 @@ def needs_audit(row):
 todo=[r for r in rows if needs_audit(r)]
 # Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
 todo.sort(key=lambda r: (not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{})), f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY, f"{r['media_type']}:{r['id']}" in posters))
-todo=todo[:16]
+todo=todo[:AUDIT_BATCH_SIZE]
+print("AUDIT_BATCH",json.dumps({"selected":len(todo),"batch_limit":AUDIT_BATCH_SIZE,"workers":AUDIT_WORKERS}),flush=True)
 if not todo and previous.get("qualityVersion")==QUALITY_VERSION:
     print("ARTWORK_UNCHANGED: no eligible pending audits",flush=True)
     raise SystemExit(0)
@@ -346,7 +349,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
 # Publish revalidated locks only when changed.
 if changed:publish()
 todo=[row for row in todo if needs_audit(row)]
-with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+with concurrent.futures.ThreadPoolExecutor(max_workers=AUDIT_WORKERS) as pool:
     futures={pool.submit(audit,row):row for row in todo}
     for f in concurrent.futures.as_completed(futures):
         try:
@@ -357,7 +360,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 if hq(prior.get(field)):value[field]=prior[field]
             posters[k]=value
             completed+=1
-            if k==PRIORITY_KEY or completed%4==0 or (compatible(value) and sum(compatible(v) for v in posters.values())==1):
+            if k==PRIORITY_KEY or completed%4==0 or (compatible(value) and not compatible(prior)):
                 publish()
         except Exception as e:
             print("Audit/checkpoint error:",type(e).__name__,flush=True)
