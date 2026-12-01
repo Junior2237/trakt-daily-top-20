@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths: ['.github/workflows/rex-apple-tv-rankings.yml','scripts/rex_apple_tv_rankings.py']
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '1-56/5 * * * *'
 permissions:
   contents: read
 concurrency:
