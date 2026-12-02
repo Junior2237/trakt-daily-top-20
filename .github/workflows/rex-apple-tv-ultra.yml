@@ -5,19 +5,18 @@ on:
     branches: [main]
     paths: ['.github/workflows/rex-apple-tv-ultra.yml','scripts/rex_apple_tv_ultra_catalog.py']
   schedule:
-    - cron: '3-58/5 * * * *'
-  workflow_run:
-    workflows: ['Rex Apple TV Combined Rankings', 'Rex Face-Safe Posters']
-    types: [completed]
-    branches: [main]
+    # Each run already publishes repeatedly while it works through the backlog.
+    # A periodic catch-up should not flood the queue with duplicate requests.
+    - cron: '3 * * * *'
 permissions:
   contents: read
 concurrency:
   group: rex-apple-tv-ultra
+  # Keep a single catalog writer without replacing a waiting push or manual run.
+  queue: max
   cancel-in-progress: false
 jobs:
   catalog:
-    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.name == 'Rex Apple TV Combined Rankings' || github.event.workflow_run.event == 'schedule'))
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
