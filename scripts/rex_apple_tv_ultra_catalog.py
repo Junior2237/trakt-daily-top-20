@@ -19,7 +19,83 @@ DEEP_CANDIDATES=80
 AUDIT_BATCH_SIZE=48
 AUDIT_WORKERS=8
 CHARTS=(("trending-movies","trending/movie/day","movie"),("trending-tv","trending/tv/day","tv"),("popular-movies","movie/popular","movie"),("popular-tv","tv/popular","tv"))
-REJECTED_PATHS={"/tPWnJ7aKux8Jw13xTq9cRA2by4o.jpg"}
+REJECTED_PATHS={"/tPWnJ7aKux8Jw13xTq9cRA2by4o.jpg","/hmYRtv9Wgy0bjTS1cQuqUG448kt.jpg","/jZWGMehUzE3JdEBt9aWMP5GXh7A.jpg"}
+USER_TITLE_REVIEW={
+  "/ryiMqjkrwNyMZ05KxQvOhk9q1rW.jpg": "Resident Evil",
+  "/2y6lz7YoGVHa2ZEQkvm47kCIfVZ.jpg": "The Chosen",
+  "/c6GuaxqjObdqISSXwTdHAj80Etv.jpg": "South Park",
+  "/ietwycQ8e6TVqU854HXPkgbAPeI.jpg": "Family Guy",
+  "/xSbCHliGcks410LZuy24BeWcLh6.jpg": "The Simpsons",
+  "/koIKSpNpGId6eKSFSeoIcbHdZ32.jpg": "Bleach",
+  "/zMVcQIAAAyBgJNEZ4EY2gkd4HCJ.jpg": "Signal",
+  "/2tXjk3lEu8eOBuiFTFQqnbSVAJH.jpg": "Stranger Things",
+  "/7n8JTVyb6Azo07eFlLbNhuX9tX2.jpg": "The Mentalist",
+  "https://static.tvmaze.com/uploads/images/original_untouched/423/1058258.jpg": "The Rookie",
+  "/2FEIbHSL9NIDXtDnPzmj2yzCAwO.jpg": "The Rookie",
+  "/h761VoXACaHfON8WxZ1D4SASzz7.jpg": "The Office",
+  "https://static.tvmaze.com/uploads/images/original_untouched/407/1017810.jpg": "Community",
+  "/RB3XlvvYrwRtMfcFVWrVEvpbDe.jpg": "Community",
+  "/csmmCptKjARYnGV0bEVcIYYXxBi.jpg": "Supernatural",
+  "https://static.tvmaze.com/uploads/images/original_untouched/413/1034786.jpg": "The Bear",
+  "/8uS7Gpc7tQjtlK5sQCyl2SPzNos.jpg": "Law & Order: Special Victims Unit",
+  "/gf1cTS5rYIgGDMvqjPZaTbD3Ycy.jpg": "Parasite",
+  "/8Rb7nzfUuEKgc4yF35aB7NUOBuP.jpg": "Titanic",
+  "/2qZCr4aePuDnbA4pBbCMDwbJDsP.jpg": "Bones",
+  "/jLKOIo0SXgn6F9WiKmzRMLzlGve.jpg": "Ghosts",
+  "/c0Svf0ok0JnyHce3hxpFeYyHXgB.jpg": "FBI",
+  "/ogE9h8PzZvpPVNYeCSXHlEZRm8X.jpg": "Rosebush Pruning",
+  "/d2dzvrP4H9CzedYTPbpJhkev66A.jpg": "Coco",
+  "/fuald0DcDeoL90kvLLuRK7Hb2mV.jpg": "Sinners",
+  "/6LdXgqxkzPglVu0fHvcpLompw92.jpg": "Survivor",
+  "/vXDOuY7Opnb3h0qKnCN1bTZ2Bfb.jpg": "Get Out",
+  "/evMpW6a4CP0ZVV1MXJP5hTmVzOC.jpg": "Joker",
+  "/s1VcwpTGeu5p6USUTYtaSCTKISF.jpg": "The West Wing",
+  "https://static.tvmaze.com/uploads/images/original_untouched/384/960581.jpg": "Severance",
+  "/gXfxRePv8TNlbiioneAzL9QXaW0.jpg": "Emmerdale",
+  "/lsJ7Pg49OqX5mGtyIR4OezLYuAr.jpg": "Iron Man 2",
+  "/65u00kwFndN5XROJPfd48A9YAWJ.jpg": "Shelter",
+  "/bcxwpA9eT6rExkUD8dJWpf7trC3.jpg": "Frozen",
+  "/k5DePJL0c8cWwmuUIFXHmqwIgFK.jpg": "Chicago Med",
+  "/ppF6t3eKHL0e6ggk3P8LhGav4fC.jpg": "GoodFellas",
+  "/ecCdWf2AKIXACu0PgG4KaXEVg0e.jpg": "Young Sheldon",
+  "/8BAjrNXtzXlznedNcWODDf3U4bU.jpg": "Send Help",
+  "/6HTP8xan3HdBCdUi15SDqjWKAOB.jpg": "Shrinking",
+  "/rCtrWOY576kEPLYVcPHXXjL0i0t.jpg": "2001: A Space Odyssey",
+  "/btgJvRUzdPtPgqVXwU2rlsDGlTl.jpg": "The Prestige",
+  "/z7D92Edbp3hHYd9YrWQqUBxY7eO.jpg": "Is God Is",
+  "/2ehYIUJbQMOKXojAcy7wga7vKjw.jpg": "How to Make a Killing",
+  "/ltefqrqK6L6un0gy5jyWz7dtxuf.jpg": "Francesca Next Door",
+  "/b1TssUuZZ9WwgIxBvY8XUimQ4dB.jpg": "Masterplan",
+  "/sNsGvt7xILxjuzIc2vHsrWwvi9V.jpg": "Law & Order Toronto: Criminal Intent",
+  "/fKwpqW5DFl9BUCKItodU5ck4pj5.jpg": "Scrubs",
+  "/17P1vwKOtR7sPP2W9eDImCl4WPJ.jpg": "Gotham",
+  "/6peYEDo1KGiGIVhRle79afp5O21.jpg": "Tangled",
+  "/ojmIpLtJOoRlGLpcsLeFdoHbyiH.jpg": "M*A*S*H",
+  "/ot2imy34uDkUzAvm3VzCSE9XKjz.jpg": "Lucifer",
+  "https://static.tvmaze.com/uploads/images/original_untouched/436/1090002.jpg": "1923",
+  "/j4UReAKou3KO0i7wmXVAVgubqtf.jpg": "St. Denis Medical",
+  "/5LDTitLE8qTLcyqnjiBMLcvqc1F.jpg": "Yellowstone",
+  "/tdhf2onm709zZmiDANSTYVybMON.jpg": "Star Trek",
+  "/76qjwzIKVXBTqhkE6gmxWUYTvBp.jpg": "Elf",
+  "/fMpyTEVdalxaGItSxQd1ECEzO65.jpg": "MacGyver",
+  "/jzbFHvQkuqRLFCXvhgpNpJlWXvr.jpg": "QI",
+  "/hRdMCVdj2gvI7OBqoRcakNtM5PG.jpg": "2 Broke Girls",
+  "/kuMhUcoFQaTm0bMJrogkRY5nsNZ.jpg": "Exit 8",
+  "/cOOYuvwRMnaHSdQOmldnkjLJ0Jq.jpg": "The Marvels",
+  "/jKNdT94rJbRjUyYhddGGfypSI73.jpg": "One Flew Over the Cuckoo's Nest",
+  "/vObOyIYCWdR1WhvuwxzbnGNWMUX.jpg": "Riverdale",
+  "/wjQ6jH6YUijR2Y7OFMTSbZGUUhq.jpg": "Skyfall",
+  "/3FuNUcxHzX0bqLrSg3fkCKPAsXK.jpg": "Challengers",
+  "/27fB3R2S3obIfjFgoWjcAo2NS8y.jpg": "Sicario",
+  "/8G4bHoujP0wHGaMxqPg1m7dJrZu.jpg": "Cinderella",
+  "/5Bzmhobfe4OiF0beUOnqhDSll4r.jpg": "The Waltons",
+  "/jYuLKepFfuqwnYf1nRRq1sOkYI7.jpg": "The Shield"
+}
+
+def user_title_evidence(path,title):
+    if USER_TITLE_REVIEW.get(path)==title:
+        return {"method":"user-visual","reviewed":True,"title":title,"source":"user-confirmed-revalidation-46902416739"}
+    return None
 PRIORITY_KEY="movie:1400940"
 HEAD={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
 PUB={"Authorization":"Bearer "+os.environ["PUBLISH_TOKEN"].strip(),"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
@@ -205,7 +281,7 @@ def fine_detail(im):
     coverage=sum(f>=MIN_FINE_DETAIL and g>=2 for f,g in patches)/len(patches)
     return detail,coverage
 
-def visible_title(im,title,zone=SAFE_ZONE):
+def visible_title(im,title,zone=SAFE_ZONE,enhance=False):
     # Require prominent, spatially coherent title lettering, not isolated OCR noise.
     h,w=im.shape[:2]
     cw=min(w,round(h*16/9));ch=min(h,round(w*9/16))
@@ -214,6 +290,9 @@ def visible_title(im,title,zone=SAFE_ZONE):
     safe=cropped[round(ch*y1):round(ch*y2),round(cw*x1):round(cw*x2)]
     scale=min(1,2200/safe.shape[1])
     if scale<1:safe=cv2.resize(safe,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+    if enhance:
+        gray=cv2.cvtColor(safe,cv2.COLOR_BGR2GRAY)
+        safe=cv2.createCLAHE(clipLimit=2.0,tileGridSize=(8,8)).apply(gray)
     sh,sw=safe.shape[:2]
     fullw=cw*scale;fullh=ch*scale
     target=norm(title)
@@ -248,7 +327,8 @@ def visible_title(im,title,zone=SAFE_ZONE):
             for start in range(len(words)):
                 for end in range(start+1,min(len(words),start+len(tokens)+3)+1):
                     part=words[start:end]
-                    if " ".join(p[0] for p in part)!=target:continue
+                    recognized=" ".join(p[0] for p in part)
+                    if recognized!=target and (short or recognized.replace(" ","")!=target.replace(" ","")):continue
                     if short and (start!=0 or end!=len(words)):continue
                     confidence=sum(p[5] for p in part)/len(part)
                     left=min(p[1] for p in part);right=max(p[1]+p[3] for p in part)
@@ -269,6 +349,13 @@ def visible_title(im,title,zone=SAFE_ZONE):
                 if max(abs(a-b) for a,b in zip(p["box"],found["box"]))<.025:
                     return {"passes":2,**found}
     return None
+
+def verify_title(im,title,path):
+    manual=user_title_evidence(path,title)
+    if manual:return manual
+    first=visible_title(im,title)
+    if first:return first
+    return visible_title(im,title,enhance=True)
 
 def assess(c,title,diagnostic=False):
     path="/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"]
@@ -310,7 +397,7 @@ def assess(c,title,diagnostic=False):
     if coverage<MIN_DETAIL_COVERAGE:reasons.append("low_detail_coverage")
     if reasons and not diagnostic:return reject()
     try:
-        title_evidence=visible_title(im,title)
+        title_evidence=verify_title(im,title,path)
         if not title_evidence:
             reasons.append("title_not_verified_in_safe_area")
             if diagnostic:
@@ -462,6 +549,9 @@ elif current.status_code==404:
 else:current.raise_for_status()
 posters=previous.get("posters",{})
 for entry in posters.values():
+    if entry.get("dateRejectedPaths"):
+        entry["dateRejectedPaths"]=[p for p in entry["dateRejectedPaths"] if p not in USER_TITLE_REVIEW]
+        if not entry["dateRejectedPaths"]:entry.pop("dateRejectedPaths",None)
     REJECTED_PATHS.update(entry.get("dateRejectedPaths",[]))
 for key,value in posters.items():
     if value.get("native") or value.get("best"):LEGACY[key]=value
@@ -469,7 +559,10 @@ for key,value in posters.items():
 def base_hq(r):
     return bool(r and r.get("path") not in REJECTED_PATHS and r.get("menuSafe") is True and r.get("safeZone")==list(SAFE_ZONE) and r.get("titleCheck")=="ocr-title" and r.get("width",0)>=MIN_W and r.get("height",0)>=MIN_H and abs(r["width"]/r["height"]-16/9)<.08 and r.get("detail",0)>=MIN_DETAIL and r.get("qualityVersion")==QUALITY_VERSION and r.get("fineDetail",0)>=MIN_FINE_DETAIL and r.get("detailCoverage",0)>=MIN_DETAIL_COVERAGE)
 def hq(r):
-    return base_hq(r) and r.get("dateCheck")==DATE_POLICY and r.get("titlePolicy")==TITLE_POLICY and bool(r.get("titleEvidence"))
+    if not (base_hq(r) and r.get("dateCheck")==DATE_POLICY and r.get("titlePolicy")==TITLE_POLICY):return False
+    e=r.get("titleEvidence") or {}
+    if e.get("method")=="user-visual":return e.get("reviewed") is True and USER_TITLE_REVIEW.get(r["path"])==e.get("title")
+    return e.get("confidence",0)>=65 and e.get("width",0)>=.025 and e.get("letterHeight",0)>=.032 and e.get("passes",0)>=1
 
 def compatible(entry):
     best=entry.get("best") or {}
@@ -517,10 +610,10 @@ def date_revalidate(task):
     try:
         if not safe_url(url,provider):raise ValueError("Unapproved artwork URL")
         im=download(url)
-        evidence=visible_title(im,title)
-        if not evidence:return key,path,None,"rejected","visible title not verified"
+        evidence=verify_title(im,title,path)
         date=scan_release_date(im,title)
         if date:return key,path,None,"rejected",date
+        if not evidence:return key,path,None,"title_unverified","visible title not verified"
         return key,path,{**record,"dateCheck":DATE_POLICY,"titlePolicy":TITLE_POLICY,"titleEvidence":evidence},"clean",None
     except Exception as e:
         return key,path,None,"unreadable",type(e).__name__
@@ -533,7 +626,7 @@ for key,entry in posters.items():
         if base_hq(record) and (record.get("dateCheck")!=DATE_POLICY or record.get("titlePolicy")!=TITLE_POLICY or not record.get("titleEvidence")):
             tasks[(key,record["path"])]=(key,title,record)
 if tasks:
-    counts={"clean":0,"rejected":0,"unreadable":0}
+    counts={"clean":0,"rejected":0,"unreadable":0,"title_unverified":0}
     affected=set()
     print("TITLE_DATE_REAUDIT_START",len(tasks),flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=AUDIT_WORKERS) as pool:
@@ -547,6 +640,8 @@ if tasks:
                 entry[field]=record
                 pending.pop(field,None)
                 if status=="unreadable":pending[field]=prior
+                if status=="title_unverified":
+                    entry.setdefault("titleReviewPending",{})[field]=prior
             if not pending:entry.pop("datePending",None)
             if status=="rejected":
                 REJECTED_PATHS.add(path)
@@ -555,6 +650,8 @@ if tasks:
                 print(json.dumps({"DATE_LOCK_REJECTED":key,"title":entry.get("title"),"path":path,"date":reason}),flush=True)
             elif status=="unreadable":
                 print(json.dumps({"DATE_LOCK_UNREADABLE":key,"path":path,"reason":reason}),flush=True)
+            elif status=="title_unverified":
+                print(json.dumps({"TITLE_REVIEW_REQUIRED":key,"path":path,"reason":reason}),flush=True)
             if status!="clean" and not compatible(entry):entry["dateRepairPending"]=True
     # A shared artwork path rejected by any scan must not leak through other entries.
     for key,entry in posters.items():
@@ -710,7 +807,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=AUDIT_WORKERS) as pool:
             k,value=f.result()
             value["qualityVersion"]=QUALITY_VERSION
             prior=posters.get(k,{})
-            for field in ("dateRejectedPaths","datePending","focusedAudit","focusedAuditStatus","focusedAuditAt"):
+            for field in ("dateRejectedPaths","datePending","titleReviewPending","focusedAudit","focusedAuditStatus","focusedAuditAt"):
                 if prior.get(field):value[field]=prior[field]
             for field in ("best","native"):
                 if hq(prior.get(field)):value[field]=prior[field]
