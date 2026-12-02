@@ -205,12 +205,12 @@ def fine_detail(im):
     coverage=sum(f>=MIN_FINE_DETAIL and g>=2 for f,g in patches)/len(patches)
     return detail,coverage
 
-def visible_title(im,title):
+def visible_title(im,title,zone=SAFE_ZONE):
     # Require prominent, spatially coherent title lettering, not isolated OCR noise.
     h,w=im.shape[:2]
     cw=min(w,round(h*16/9));ch=min(h,round(w*9/16))
     cropped=im[(h-ch)//2:(h-ch)//2+ch,(w-cw)//2:(w-cw)//2+cw]
-    x1,y1,x2,y2=SAFE_ZONE
+    x1,y1,x2,y2=zone
     safe=cropped[round(ch*y1):round(ch*y2),round(cw*x1):round(cw*x2)]
     scale=min(1,2200/safe.shape[1])
     if scale<1:safe=cv2.resize(safe,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
@@ -270,12 +270,29 @@ def visible_title(im,title):
                     return {"passes":2,**found}
     return None
 
-def assess(c,title):
+def assess(c,title,diagnostic=False):
     path="/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"]
-    if path in REJECTED_PATHS:return None
-    im=download(c["url"])
+    reasons=[]
+    measurements={}
+    def reject():
+        print("ARTWORK_REJECTED",json.dumps({"title":title,"provider":c["provider"],
+              "path":path,"reasons":reasons,**measurements}),flush=True)
+        return None
+    if path in REJECTED_PATHS:
+        reasons.append("previously_rejected")
+        return reject()
+    try:
+        im=download(c["url"])
+    except Exception as exc:
+        status=getattr(getattr(exc,"response",None),"status_code",None)
+        reasons.append("source_missing" if status in (404,410) else "download_or_decode_error")
+        measurements.update({"httpStatus":status,"errorType":type(exc).__name__})
+        return reject()
     h,w=im.shape[:2]
-    if w<MIN_W or h<MIN_H or abs(w/h-16/9)>=.08:return None
+    measurements.update({"width":w,"height":h})
+    if w<MIN_W or h<MIN_H:reasons.append("below_4k")
+    if abs(w/h-16/9)>=.08:reasons.append("wrong_aspect_ratio")
+    if reasons:return reject()
     # Match the actual center-cover crop before testing title placement.
     cw=min(w,round(h*16/9));ch=min(h,round(w*9/16))
     ox=(w-cw)//2;oy=(h-ch)//2
@@ -284,15 +301,40 @@ def assess(c,title):
     thumb=cv2.resize(cropped,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA) if scale<1 else cropped
     gray=cv2.cvtColor(cv2.resize(thumb,(640,360),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2GRAY)
     sharp=float(cv2.Laplacian(gray,cv2.CV_32F).var())
-    if sharp<MIN_DETAIL:return None
+    measurements["detail"]=round(sharp,2)
+    if sharp<MIN_DETAIL:reasons.append("low_overall_detail")
+    if reasons and not diagnostic:return reject()
     fine,coverage=fine_detail(cropped)
-    if fine<MIN_FINE_DETAIL or coverage<MIN_DETAIL_COVERAGE:return None
-    title_evidence=visible_title(im,title)
-    if not title_evidence:return None
-    date=scan_release_date(im,title)
-    if date:
-        print(json.dumps({"DATE_REJECTED":path,"title":title,"date":date}),flush=True)
-        return None
+    measurements.update({"fineDetail":round(fine,4),"detailCoverage":round(coverage,4)})
+    if fine<MIN_FINE_DETAIL:reasons.append("low_fine_detail")
+    if coverage<MIN_DETAIL_COVERAGE:reasons.append("low_detail_coverage")
+    if reasons and not diagnostic:return reject()
+    try:
+        title_evidence=visible_title(im,title)
+        if not title_evidence:
+            reasons.append("title_not_verified_in_safe_area")
+            if diagnostic:
+                full=visible_title(im,title,zone=(0,0,1,1))
+                if full:
+                    measurements["fullFrameTitleBox"]=full["box"]
+                    x1,y1,x2,y2=full["box"]
+                    sx1,sy1,sx2,sy2=SAFE_ZONE
+                    reasons[-1]="title_outside_safe_area" if x1<=sx1 or y1<=sy1 or x2>=sx2 or y2>=sy2 else "title_ocr_crop_mismatch"
+    except Exception as exc:
+        reasons.append("title_check_error")
+        measurements["titleErrorType"]=type(exc).__name__
+        title_evidence=None
+    if reasons and not diagnostic:return reject()
+    try:
+        date=scan_release_date(im,title)
+        if date:
+            reasons.append("printed_release_date")
+            measurements["printedDate"]=date
+            print(json.dumps({"DATE_REJECTED":path,"title":title,"date":date}),flush=True)
+    except Exception as exc:
+        reasons.append("date_check_error")
+        measurements["dateErrorType"]=type(exc).__name__
+    if reasons:return reject()
     # Real original dimensions, then image detail. Never artificially upscale.
     # Prefer native UHD, then resolution and measured detail.
     score=2*min(fine/3,2)+2*coverage+min(math.log1p(sharp)/7,2)+.10*math.log2(w*h)
@@ -306,13 +348,13 @@ def artwork_fingerprint(url):
     coeff=cv2.dct(gray)[:8,:8].flatten()[1:]
     return coeff>np.median(coeff)
 
-def audit(row,excluded_paths=None,reference_hashes=None,exhaustive=False,candidate_limit=STANDARD_CANDIDATES):
+def audit(row,excluded_paths=None,reference_hashes=None,exhaustive=False,candidate_limit=STANDARD_CANDIDATES,diagnostic=False):
     excluded_paths=set(excluded_paths or ())
     reference_hashes=reference_hashes or []
     def alternative(c):
         path="/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"]
         if path in excluded_paths:return None
-        result=assess(c,title)
+        result=assess(c,title,diagnostic=diagnostic)
         if result and reference_hashes:
             fingerprint=artwork_fingerprint(c["url"])
             if any(int(np.count_nonzero(fingerprint!=old))<10 for old in reference_hashes):return None
@@ -580,6 +622,48 @@ if pending_replacements:
             except Exception as exc:
                 print("TARGET_REPLACEMENT_ERROR",json.dumps({"key":futures[future],"type":type(exc).__name__}),flush=True)
 
+# One-off audit for the requested titles. Bypass the routine cooldown and
+# candidate cap, but keep all quality checks and never overwrite a live lock.
+FOCUSED_AUDIT="dec02-four-titles-v1"
+FOCUSED_KEYS={"tv:84773","movie:1280115","tv:103540","tv:279246"}
+def focused_scan(row,prior):
+    return audit(row,excluded_paths=prior.get("dateRejectedPaths",[]),
+                 exhaustive=True,diagnostic=True)
+
+focused=[r for r in rows if f"{r['media_type']}:{r['id']}" in FOCUSED_KEYS
+         and not compatible(posters.get(f"{r['media_type']}:{r['id']}",{}))
+         and posters.get(f"{r['media_type']}:{r['id']}",{}).get("focusedAudit")!=FOCUSED_AUDIT]
+if focused:
+    focused_changed=False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures={}
+        for row in focused:
+            key=f"{row['media_type']}:{row['id']}"
+            futures[pool.submit(focused_scan,row,posters.get(key,{}))]=key
+        for future in concurrent.futures.as_completed(futures):
+            key=futures[future]
+            try:
+                _,candidate=future.result()
+                prior=posters.get(key,{})
+                qualified=compatible(candidate)
+                status="qualified" if qualified else "no_qualifying_artwork"
+                if not qualified and any(p.get("status","").startswith("error:") for p in candidate["providers"].values()):
+                    status="provider_error_will_retry"
+                else:
+                    value={**prior,**candidate} if qualified else {**prior,"title":candidate["title"]}
+                    value.update({"focusedAudit":FOCUSED_AUDIT,"focusedAuditStatus":status,
+                                  "focusedAuditAt":datetime.now(timezone.utc).isoformat()})
+                    if qualified:
+                        value["qualityVersion"]=QUALITY_VERSION
+                        value.pop("dateRepairPending",None)
+                    posters[key]=value
+                    focused_changed=True
+                print("FOCUSED_AUDIT_RESULT",json.dumps({"key":key,"title":candidate["title"],
+                      "status":status,"providers":candidate["providers"]}),flush=True)
+            except Exception as exc:
+                print("FOCUSED_AUDIT_ERROR",json.dumps({"key":key,"type":type(exc).__name__}),flush=True)
+    if focused_changed:publish()
+
 todo=[r for r in rows if needs_audit(r)]
 # Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
 todo.sort(key=lambda r: (not posters.get(f"{r['media_type']}:{r['id']}",{}).get("dateRepairPending"), not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{})), f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY, f"{r['media_type']}:{r['id']}" in posters))
@@ -626,7 +710,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=AUDIT_WORKERS) as pool:
             k,value=f.result()
             value["qualityVersion"]=QUALITY_VERSION
             prior=posters.get(k,{})
-            for field in ("dateRejectedPaths","datePending"):
+            for field in ("dateRejectedPaths","datePending","focusedAudit","focusedAuditStatus","focusedAuditAt"):
                 if prior.get(field):value[field]=prior[field]
             for field in ("best","native"):
                 if hq(prior.get(field)):value[field]=prior[field]
