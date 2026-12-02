@@ -248,7 +248,24 @@ def assess(c,title):
     return {"path":"/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"],"provider":c["provider"],"width":w,"height":h,"titleCheck":"ocr-title","menuSafe":True,"safeZone":list(SAFE_ZONE),"qualityVersion":QUALITY_VERSION,"dateCheck":DATE_POLICY,"score":round(score,4),"detail":round(sharp,2),"fineDetail":round(fine,4),"detailCoverage":round(coverage,4)}
 def lang_rank(c):
     return 2 if c.get("language") in ("en","eng") else 1 if c.get("language") in (None,"","00","null") else 0
-def audit(row):
+def artwork_fingerprint(url):
+    # Perceptual hash detects near-identical imagery at different URLs.
+    image=download(url)
+    gray=cv2.cvtColor(cv2.resize(image,(32,32),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2GRAY).astype(np.float32)
+    coeff=cv2.dct(gray)[:8,:8].flatten()[1:]
+    return coeff>np.median(coeff)
+
+def audit(row,excluded_paths=None,reference_hashes=None,exhaustive=False):
+    excluded_paths=set(excluded_paths or ())
+    reference_hashes=reference_hashes or []
+    def alternative(c):
+        path="/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"]
+        if path in excluded_paths:return None
+        result=assess(c,title)
+        if result and reference_hashes:
+            fingerprint=artwork_fingerprint(c["url"])
+            if any(int(np.count_nonzero(fingerprint!=old))<10 for old in reference_hashes):return None
+        return result
     kind,ident=row["media_type"],row["id"];title=row.get("title") or row.get("name") or ""
     key=f"{kind}:{ident}"
     ids=get(f"{TMDB}/{kind}/{ident}/external_ids",HEAD) or {}
@@ -262,7 +279,7 @@ def audit(row):
         if provider in HOSTS and safe_url(url,provider) and url not in seen_urls:
             seen_urls.add(url)
             try:
-                verified=assess({"url":url,"provider":provider},title)
+                verified=alternative({"url":url,"provider":provider})
                 if verified and not any(x["path"]==verified["path"] for x in results):results.append(verified)
             except Exception:pass
     for provider,fn in [("tmdb",lambda:tmdb_gallery(kind,ident)),("tvmaze",lambda:maze_gallery(kind,ids)),("fanart",lambda:fanart_gallery(kind,ident,ids)),("tvdb",lambda:tvdb_gallery(kind,ids))]:
@@ -272,12 +289,12 @@ def audit(row):
             # Probe highest-resolution candidates first; all providers are checked.
             pool=[c for c in candidates if lang_rank(c)>0 and (not c["width"] or c["width"]>=MIN_W) and (not c["height"] or c["height"]>=MIN_H)]
             stats[provider]={"discovered":len(candidates),"checked":0,"verified":0,"status":"not applicable" if provider=="tvmaze" and kind=="movie" else "ok"}
-            for c in pool[:100 if key==PRIORITY_KEY else 24]:
+            for c in (pool if exhaustive else pool[:100 if key==PRIORITY_KEY else 24]):
                 if c["url"] in seen_urls:continue
                 seen_urls.add(c["url"])
                 stats[provider]["checked"]+=1
                 try:
-                    verified=assess(c,title)
+                    verified=alternative(c)
                     if verified:
                         results.append(verified);stats[provider]["verified"]+=1
                 except Exception:continue
@@ -447,6 +464,62 @@ if tasks:
         if compatible(entry):entry.pop("dateRepairPending",None)
     print("DATE_REAUDIT_RESULT",json.dumps({**counts,"affected_titles":len(affected)}),flush=True)
     publish()
+
+
+# Explicit user-requested replacements. Never delete a title or alter an
+# unaffected lock. The old image remains live if no equally qualified,
+# visibly different alternative exists. A successful replacement is locked.
+REPLACEMENT_REQUEST="godfather-parasite-v1"
+REPLACEMENT_TARGETS={"movie:238":"The Godfather","movie:496243":"Parasite"}
+
+def replace_requested(key,title):
+    prior=posters.get(key,{})
+    if prior.get("replacementRequest")==REPLACEMENT_REQUEST:
+        return key,None,"already attempted"
+    if not compatible(prior):
+        return key,None,"no current qualified lock"
+    paths={record["path"] for field in ("best","native") if (record:=prior.get(field)) and record.get("path")}
+    hashes=[]
+    for field in ("best","native"):
+        record=prior.get(field) or {}
+        path=record.get("path")
+        if not path:continue
+        url="https://image.tmdb.org/t/p/original"+path if path.startswith("/") else path
+        if not safe_url(url,record.get("provider")):continue
+        try:hashes.append(artwork_fingerprint(url))
+        except Exception:pass
+    if not hashes:
+        return key,None,"original image could not be fingerprinted"
+    kind,ident=key.split(":")
+    _,candidate=audit({"media_type":kind,"id":int(ident),"title":title},excluded_paths=paths,reference_hashes=hashes,exhaustive=True)
+    candidate["qualityVersion"]=QUALITY_VERSION
+    if not compatible(candidate):
+        return key,{**prior,"replacementRequest":REPLACEMENT_REQUEST,"replacementStatus":"no qualifying alternative","replacementCheckedAt":datetime.now(timezone.utc).isoformat()},"no qualifying alternative; original kept"
+    # Require native TMDB fallback to differ too, regardless of external choice.
+    if any((candidate.get(field) or {}).get("path") in paths for field in ("best","native")):
+        raise RuntimeError("Replacement selected original path")
+    candidate["replacementRequest"]=REPLACEMENT_REQUEST
+    candidate["replacementStatus"]="replaced"
+    candidate["replacementPreviousPaths"]=sorted(paths)
+    candidate["replacementCheckedAt"]=datetime.now(timezone.utc).isoformat()
+    for field in ("dateRejectedPaths",):
+        if prior.get(field):candidate[field]=prior[field]
+    return key,candidate,"replaced"
+
+pending_replacements=[(key,title) for key,title in REPLACEMENT_TARGETS.items() if posters.get(key,{}).get("replacementRequest")!=REPLACEMENT_REQUEST and compatible(posters.get(key,{}))]
+if pending_replacements:
+    print("TARGET_REPLACEMENT_START",json.dumps([key for key,_ in pending_replacements]),flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures={pool.submit(replace_requested,key,title):key for key,title in pending_replacements}
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                key,value,status=future.result()
+                if value is not None:
+                    posters[key]=value
+                    publish()
+                print("TARGET_REPLACEMENT_RESULT",json.dumps({"key":key,"status":status,"best":(posters.get(key,{}).get("best") or {}).get("path"),"native":(posters.get(key,{}).get("native") or {}).get("path")}),flush=True)
+            except Exception as exc:
+                print("TARGET_REPLACEMENT_ERROR",json.dumps({"key":futures[future],"type":type(exc).__name__}),flush=True)
 
 todo=[r for r in rows if needs_audit(r)]
 # Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
