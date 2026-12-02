@@ -7,7 +7,7 @@ API="https://api.github.com/repos/Junior2237/rex-poster-test"
 FILE="apple_tv_combined_rankings.json"
 HEAD={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
 PUB={"Authorization":"Bearer "+os.environ["PUBLISH_TOKEN"].strip(),"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
-SCAN_PAGES=15
+SCAN_PAGES=30
 CHARTS=(("trending-movies","trending/movie/day","movie"),("trending-tv","trending/tv/day","tv"),("popular-movies","movie/popular","movie"),("popular-tv","tv/popular","tv"))
 def get(url,headers,params=None):
     for attempt in range(3):
@@ -45,7 +45,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
 counts={label:len(feed) for label,feed in fetched}
 if any(not count for count in counts.values()):raise RuntimeError("Incomplete charts; retain previous ranking")
 rows=merge_charts([feed for _,feed in fetched])
-out={"schemaVersion":1,"chart":"tmdb/combined-trending-popular","chartCounts":counts,"chartRows":rows}
+out={"schemaVersion":1,"scanPages":SCAN_PAGES,"chart":"tmdb/combined-trending-popular","chartCounts":counts,"chartRows":rows}
 r=requests.get(API+"/contents/"+FILE,headers=PUB,timeout=30)
 sha=None
 if r.status_code==200:

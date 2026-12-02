@@ -13,7 +13,9 @@ QUALITY_VERSION=5
 MIN_W,MIN_H,MIN_DETAIL=3840,2160,800
 MIN_FINE_DETAIL=0.95
 MIN_DETAIL_COVERAGE=0.25
-SCAN_PAGES=15
+SCAN_PAGES=30
+STANDARD_CANDIDATES=48
+DEEP_CANDIDATES=80
 AUDIT_BATCH_SIZE=48
 AUDIT_WORKERS=8
 CHARTS=(("trending-movies","trending/movie/day","movie"),("trending-tv","trending/tv/day","tv"),("popular-movies","movie/popular","movie"),("popular-tv","tv/popular","tv"))
@@ -255,7 +257,7 @@ def artwork_fingerprint(url):
     coeff=cv2.dct(gray)[:8,:8].flatten()[1:]
     return coeff>np.median(coeff)
 
-def audit(row,excluded_paths=None,reference_hashes=None,exhaustive=False):
+def audit(row,excluded_paths=None,reference_hashes=None,exhaustive=False,candidate_limit=STANDARD_CANDIDATES):
     excluded_paths=set(excluded_paths or ())
     reference_hashes=reference_hashes or []
     def alternative(c):
@@ -289,7 +291,7 @@ def audit(row,excluded_paths=None,reference_hashes=None,exhaustive=False):
             # Probe highest-resolution candidates first; all providers are checked.
             pool=[c for c in candidates if lang_rank(c)>0 and (not c["width"] or c["width"]>=MIN_W) and (not c["height"] or c["height"]>=MIN_H)]
             stats[provider]={"discovered":len(candidates),"checked":0,"verified":0,"status":"not applicable" if provider=="tvmaze" and kind=="movie" else "ok"}
-            for c in (pool if exhaustive else pool[:100 if key==PRIORITY_KEY else 24]):
+            for c in (pool if exhaustive else pool[:max(100,candidate_limit) if key==PRIORITY_KEY else candidate_limit]):
                 if c["url"] in seen_urls:continue
                 seen_urls.add(c["url"])
                 stats[provider]["checked"]+=1
@@ -303,7 +305,7 @@ def audit(row,excluded_paths=None,reference_hashes=None,exhaustive=False):
     results.sort(key=lambda c:(c["score"],c["width"]*c["height"],c["detail"],c["path"]),reverse=True)
     native=next((c for c in results if c["provider"]=="tmdb"),None)
     print(json.dumps({"key":key,"title":title,"providers":stats,"best":results[0] if results else None}),flush=True)
-    return key,{"title":title,"best":results[0] if results else None,"native":native,"providers":stats,"checkedAt":datetime.now(timezone.utc).isoformat()}
+    return key,{"title":title,"best":results[0] if results else None,"native":native,"providers":stats,"candidateLimit":candidate_limit,"checkedAt":datetime.now(timezone.utc).isoformat()}
 TVDB_HEADERS=None
 if TVDB:
     try:
@@ -345,7 +347,7 @@ def merge_charts(feeds):
 assert [r["id"] for r in merge_charts([[{"id":1,"media_type":"movie"},{"id":3,"media_type":"movie"}],[{"id":2,"media_type":"tv"},{"id":1,"media_type":"movie"}]])]==[1,2,3]
 # Use the independent rankings snapshot to avoid duplicate chart API work.
 snapshot=get(PROD+"apple_tv_combined_rankings.json")
-if snapshot and snapshot.get("schemaVersion")==1 and snapshot.get("chart")=="tmdb/combined-trending-popular" and snapshot.get("chartRows") and all(snapshot.get("chartCounts",{}).get(label,0)>0 for label,_,_ in CHARTS):
+if snapshot and snapshot.get("schemaVersion")==1 and snapshot.get("scanPages",0)>=SCAN_PAGES and snapshot.get("chart")=="tmdb/combined-trending-popular" and snapshot.get("chartRows") and all(snapshot.get("chartCounts",{}).get(label,0)>0 for label,_,_ in CHARTS):
     rows=snapshot["chartRows"]
     chart_counts=snapshot["chartCounts"]
 else:
@@ -386,10 +388,15 @@ def compatible_legacy(entry):
     r=entry.get("native") or entry.get("best") or {}
     return r.get("provider")=="tmdb" and r.get("width",0)>=MIN_W and r.get("height",0)>=MIN_H and r.get("detail",0)>=MIN_DETAIL
 
+def needs_deep_audit(old):
+    if old.get("candidateLimit",24)>=DEEP_CANDIDATES:return False
+    return any(p.get("checked",0)>=old.get("candidateLimit",24) and p.get("discovered",0)>p.get("checked",0) for p in (old.get("providers") or {}).values())
+
 def needs_audit(row):
     old=posters.get(f"{row['media_type']}:{row['id']}",{})
     if old.get("dateRepairPending"):return True
     if compatible(old):return False
+    if needs_deep_audit(old):return True
     if any((old.get(field) or {}).get("path") in REJECTED_PATHS for field in ("best","native")):return True
     try:
         last=datetime.fromisoformat(old.get("checkedAt",""))
@@ -561,7 +568,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
 if changed:publish()
 todo=[row for row in todo if needs_audit(row)]
 with concurrent.futures.ThreadPoolExecutor(max_workers=AUDIT_WORKERS) as pool:
-    futures={pool.submit(audit,row):row for row in todo}
+    futures={pool.submit(audit,row,candidate_limit=DEEP_CANDIDATES if needs_deep_audit(posters.get(f"{row['media_type']}:{row['id']}",{})) else STANDARD_CANDIDATES):row for row in todo}
     for f in concurrent.futures.as_completed(futures):
         try:
             k,value=f.result()
