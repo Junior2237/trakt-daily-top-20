@@ -1,5 +1,5 @@
 """Independent Apple TV titled-artwork catalog; never edits textless artwork."""
-import os,re,json,time,base64,subprocess,unicodedata,concurrent.futures,math
+import os,re,json,time,base64,subprocess,unicodedata,concurrent.futures,math,threading
 from datetime import datetime,timezone
 from urllib.parse import urlparse,urljoin
 import requests,cv2,numpy as np
@@ -15,9 +15,17 @@ MIN_FINE_DETAIL=0.95
 MIN_DETAIL_COVERAGE=0.25
 SCAN_PAGES=100
 STANDARD_CANDIDATES=48
-DEEP_CANDIDATES=80
-AUDIT_BATCH_SIZE=48
-AUDIT_WORKERS=8
+DEEP_CANDIDATES=120
+AUDIT_BATCH_SIZE=72
+AUDIT_WORKERS=12
+DEEP_BATCH_SLOTS=18
+# Overlap provider I/O without launching more CPU-heavy OCR than the runner can handle.
+OCR_SLOTS=threading.BoundedSemaphore(max(1,min(8,os.cpu_count() or 4)))
+
+def run_ocr(*args,**kwargs):
+    with OCR_SLOTS:
+        return subprocess.run(*args,**kwargs)
+
 CHARTS=(("trending-movies","trending/movie/day","movie"),("trending-tv","trending/tv/day","tv"),("popular-movies","movie/popular","movie"),("popular-tv","tv/popular","tv"))
 REJECTED_PATHS={"/tPWnJ7aKux8Jw13xTq9cRA2by4o.jpg","/hmYRtv9Wgy0bjTS1cQuqUG448kt.jpg","/jZWGMehUzE3JdEBt9aWMP5GXh7A.jpg"}
 USER_TITLE_REVIEW={
@@ -252,7 +260,7 @@ def scan_release_date(im,title):
             view=cv2.resize(view,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
         ok,buf=cv2.imencode(".png",view)
         if not ok:raise RuntimeError("Date OCR encoding failed")
-        result=subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm",mode],input=buf.tobytes(),capture_output=True,timeout=30,env={**os.environ,"OMP_THREAD_LIMIT":"1"})
+        result=run_ocr(["tesseract","stdin","stdout","-l","eng","--psm",mode],input=buf.tobytes(),capture_output=True,timeout=30,env={**os.environ,"OMP_THREAD_LIMIT":"1"})
         if result.returncode!=0:raise RuntimeError("Date OCR failed")
         match=promotional_date(result.stdout.decode("utf-8","replace"),title)
         if match:return match
@@ -303,7 +311,7 @@ def visible_title(im,title,zone=SAFE_ZONE,enhance=False):
     if not ok:return None
     evidence=[]
     for mode in ("11","6","12"):
-        r=subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm",mode,"tsv"],input=buf.tobytes(),capture_output=True,timeout=30,env={**os.environ,"OMP_THREAD_LIMIT":"1"})
+        r=run_ocr(["tesseract","stdin","stdout","-l","eng","--psm",mode,"tsv"],input=buf.tobytes(),capture_output=True,timeout=30,env={**os.environ,"OMP_THREAD_LIMIT":"1"})
         if r.returncode!=0:continue
         lines={}
         for raw in r.stdout.decode("utf-8","replace").splitlines()[1:]:
@@ -435,6 +443,20 @@ def artwork_fingerprint(url):
     coeff=cv2.dct(gray)[:8,:8].flatten()[1:]
     return coeff>np.median(coeff)
 
+def eligible_provider_pool(candidates,seen_urls):
+    # Count only unique candidates that can meet the file requirements. Actual
+    # dimensions and aspect ratio are still verified from the original bytes.
+    eligible=[]
+    seen=set(seen_urls)
+    for c in candidates:
+        w,h=c["width"],c["height"]
+        if c["url"] in seen or lang_rank(c)<=0:continue
+        if (w and w<MIN_W) or (h and h<MIN_H):continue
+        if w and h and abs(w/h-16/9)>=.08:continue
+        seen.add(c["url"])
+        eligible.append(c)
+    return eligible
+
 def audit(row,excluded_paths=None,reference_hashes=None,exhaustive=False,candidate_limit=STANDARD_CANDIDATES,diagnostic=False):
     excluded_paths=set(excluded_paths or ())
     reference_hashes=reference_hashes or []
@@ -467,10 +489,12 @@ def audit(row,excluded_paths=None,reference_hashes=None,exhaustive=False,candida
             candidates=[c for c in fn() if c]
             candidates.sort(key=lambda c:(lang_rank(c),c["width"]*c["height"],c["votes"]),reverse=True)
             # Probe highest-resolution candidates first; all providers are checked.
-            pool=[c for c in candidates if lang_rank(c)>0 and (not c["width"] or c["width"]>=MIN_W) and (not c["height"] or c["height"]>=MIN_H)]
-            stats[provider]={"discovered":len(candidates),"checked":0,"verified":0,"status":"not applicable" if provider=="tvmaze" and kind=="movie" else "ok"}
-            for c in (pool if exhaustive else pool[:max(100,candidate_limit) if key==PRIORITY_KEY else candidate_limit]):
-                if c["url"] in seen_urls:continue
+            pool=eligible_provider_pool(candidates,seen_urls)
+            limit=max(100,candidate_limit) if key==PRIORITY_KEY else candidate_limit
+            selected=pool if exhaustive else pool[:limit]
+            stats[provider]={"discovered":len(candidates),"eligible":len(pool),"unscanned":len(pool)-len(selected),
+                             "checked":0,"verified":0,"status":"not applicable" if provider=="tvmaze" and kind=="movie" else "ok"}
+            for c in selected:
                 seen_urls.add(c["url"])
                 stats[provider]["checked"]+=1
                 try:
@@ -571,7 +595,14 @@ def compatible_legacy(entry):
 
 def needs_deep_audit(old):
     if old.get("candidateLimit",24)>=DEEP_CANDIDATES:return False
-    return any(p.get("checked",0)>=old.get("candidateLimit",24) and p.get("discovered",0)>p.get("checked",0) for p in (old.get("providers") or {}).values())
+    limit=old.get("candidateLimit",24)
+    return any((p["unscanned"]>0 if isinstance(p.get("unscanned"),int)
+                else p.get("checked",0)>=limit and p.get("discovered",0)>p.get("checked",0))
+               for p in (old.get("providers") or {}).values())
+
+def audit_candidate_limit(old):
+    if needs_deep_audit(old):return DEEP_CANDIDATES
+    return max(STANDARD_CANDIDATES,min(DEEP_CANDIDATES,old.get("candidateLimit",STANDARD_CANDIDATES)))
 
 def needs_audit(row):
     old=posters.get(f"{row['media_type']}:{row['id']}",{})
@@ -767,9 +798,18 @@ def audit_order(row):
     # retries of a large exhausted catalog. Rank order remains stable within bands.
     return (not old.get("dateRepairPending"),key!=PRIORITY_KEY,key in posters,
             not compatible_legacy(LEGACY.get(key,{})))
-todo.sort(key=audit_order)
-todo=todo[:AUDIT_BATCH_SIZE]
-print("AUDIT_BATCH",json.dumps({"selected":len(todo),"batch_limit":AUDIT_BATCH_SIZE,"workers":AUDIT_WORKERS}),flush=True)
+def select_audit_batch(rows,catalog):
+    ordered=sorted(rows,key=audit_order)
+    def row_key(r):return f"{r['media_type']}:{r['id']}"
+    # Reserve part of each batch for previously capped galleries so continuous
+    # discovery of unseen titles cannot starve that deeper pass.
+    deep=[r for r in ordered if needs_deep_audit(catalog.get(row_key(r),{}))][:DEEP_BATCH_SLOTS]
+    reserved={row_key(r) for r in deep}
+    return [r for r in ordered if row_key(r) not in reserved][:AUDIT_BATCH_SIZE-len(deep)]+deep
+
+todo=select_audit_batch(todo,posters)
+deep_count=sum(needs_deep_audit(posters.get(f"{r['media_type']}:{r['id']}",{})) for r in todo)
+print("AUDIT_BATCH",json.dumps({"selected":len(todo),"deep":deep_count,"batch_limit":AUDIT_BATCH_SIZE,"workers":AUDIT_WORKERS}),flush=True)
 if not todo and previous.get("qualityVersion")==QUALITY_VERSION and previous.get("titlePolicy")==TITLE_POLICY:
     print("ARTWORK_UNCHANGED: no eligible pending audits",flush=True)
     raise SystemExit(0)
@@ -805,7 +845,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
 if changed:publish()
 todo=[row for row in todo if needs_audit(row)]
 with concurrent.futures.ThreadPoolExecutor(max_workers=AUDIT_WORKERS) as pool:
-    futures={pool.submit(audit,row,candidate_limit=DEEP_CANDIDATES if needs_deep_audit(posters.get(f"{row['media_type']}:{row['id']}",{})) else STANDARD_CANDIDATES):row for row in todo}
+    futures={pool.submit(audit,row,candidate_limit=audit_candidate_limit(posters.get(f"{row['media_type']}:{row['id']}",{}))):row for row in todo}
     for f in concurrent.futures.as_completed(futures):
         try:
             k,value=f.result()
