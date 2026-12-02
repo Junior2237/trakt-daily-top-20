@@ -111,6 +111,75 @@ def download(u):
         if im is None:raise ValueError("Decode failed")
         return im
     raise ValueError("Too many redirects")
+
+# Date policy is independent of the existing v5 image-quality standard.
+DATE_POLICY=1
+MONTH=r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+DAY=r"(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?"
+YEAR=r"(?:19|20)\d{2}"
+WEEKDAY=r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+PROMO=r"(?:coming|premieres?|premiering|releases?|releasing|opens?|opening|streaming|available|in\s+(?:theat(?:er|re)s|cinemas)|only\s+in|on\s+netflix|starts?|from)"
+DATE_PATTERNS=[
+    re.compile(r"\b"+MONTH+r"\.?\s+(?:"+YEAR+r"|"+DAY+r")(?:\s*,?\s*"+YEAR+r")?\b",re.I),
+    re.compile(r"\b"+DAY+r"\s+"+MONTH+r"\.?(?:\s*,?\s*"+YEAR+r")?\b",re.I),
+    re.compile(r"(?<!\d)"+YEAR+r"[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])(?!\d)"),
+    re.compile(r"(?<!\d)(?:0?[1-9]|[12]\d|3[01])\s*[/.-]\s*(?:0?[1-9]|[12]\d|3[01])\s*[/.-]\s*(?:"+YEAR+r"|\d{2})(?!\d)"),
+    re.compile(r"\b"+PROMO+r"\b[^\n]{0,35}\b(?:"+YEAR+r"|(?:this|next)\s+(?:"+WEEKDAY+r"|week|month|summer|winter|spring|fall|autumn)|"+WEEKDAY+r"|(?:0?[1-9]|1[0-2])\s*[/.-]\s*(?:0?[1-9]|[12]\d|3[01]))\b",re.I),
+    # Common date-only promotional lettering: 12.18, 07/17, 17.07.
+    # Require a two-digit second component, and valid month/day bounds.
+    re.compile(r"(?<![\w\d])(?:(?:0?[1-9]|1[0-2])\s*[./]\s*(?:0[1-9]|[12]\d|3[01])|(?:0?[1-9]|[12]\d|3[01])\s*[./]\s*(?:0[1-9]|1[0-2]))(?![\w\d])"),
+]
+def promotional_date(text,title):
+    t=unicodedata.normalize("NFKD",str(text)).encode("ascii","ignore").decode().lower()
+    # Exempt complete official title phrases, not individual numbers or months.
+    words=norm(title).split()
+    if words:
+        pattern=r"(?<!\w)"+r"[\W_]+".join(re.escape(w) for w in words)+r"(?!\w)"
+        # Do not erase a standalone year when it is directly preceded by release language.
+        def title_replacement(m):
+            if len(words)==1 and words[0].isdigit() and re.search(PROMO+r"\s*$",t[max(0,m.start()-35):m.start()],re.I):
+                return m.group(0)
+            return " "
+        t=re.sub(pattern,title_replacement,t)
+    # OCR sometimes splits a month and a date onto separate lines.
+    t=re.sub(r"\s+"," ",t)
+    for pattern in DATE_PATTERNS:
+        match=pattern.search(t)
+        if match:return match.group(0)
+    return None
+
+for sample,title in [
+    ("Coming December 18","Hexed"),("ONLY IN THEATERS JULY 17","Clayface"),
+    ("NOVEMBER 2026","The Diplomat"),("STREAMING OCTOBER 24","Silo"),
+    ("12/18/2026","The Body"),("2026-12-18","The Body"),("18 DEC","The Body"),
+    ("COMING THIS FRIDAY","The Body"),("12.18","The Body"),("PREMIERES 2027","The Body"),
+    ("BLADE RUNNER 2049\nONLY IN CINEMAS OCT 6","Blade Runner 2049")]:
+    assert promotional_date(sample,title),(sample,title)
+for sample,title in [
+    ("BLADE RUNNER 2049","Blade Runner 2049"),("28 YEARS LATER","28 Years Later"),
+    ("1917","1917"),("FANTASTIC FOUR","Fantastic Four"),("THE 100","The 100"),
+    ("JULY 4","July 4"),("2001 A SPACE ODYSSEY","2001: A Space Odyssey"),
+    ("SEASON 2","The Rookie"),("RATED 8.5","The Body"),("MAY THE FORCE BE WITH YOU","Star Wars")]:
+    assert not promotional_date(sample,title),(sample,title)
+
+def scan_release_date(im,title):
+    # Whole image plus overlapping upper/lower panels at higher effective detail.
+    # Never limit date recognition to the title's menu-safe area.
+    h,w=im.shape[:2]
+    views=[(im,2400,"11"),(im[:round(h*.60)],3000,"11"),(im[round(h*.40):],3000,"11")]
+    for view,max_width,mode in views:
+        if view.shape[1]>max_width:
+            scale=max_width/view.shape[1]
+            view=cv2.resize(view,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+        ok,buf=cv2.imencode(".png",view)
+        if not ok:raise RuntimeError("Date OCR encoding failed")
+        result=subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm",mode],input=buf.tobytes(),capture_output=True,timeout=30,env={**os.environ,"OMP_THREAD_LIMIT":"1"})
+        if result.returncode!=0:raise RuntimeError("Date OCR failed")
+        match=promotional_date(result.stdout.decode("utf-8","replace"),title)
+        if match:return match
+    return None
+
+
 def fine_detail(im):
     # Evaluate actual image detail at 1920x1080, rather than a small thumbnail.
     gray=cv2.cvtColor(cv2.resize(im,(1920,1080),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -169,10 +238,14 @@ def assess(c,title):
             verified=True
             break
     if not verified:return None
+    date=scan_release_date(im,title)
+    if date:
+        print(json.dumps({"DATE_REJECTED":path,"title":title,"date":date}),flush=True)
+        return None
     # Real original dimensions, then image detail. Never artificially upscale.
     # Prefer native UHD, then resolution and measured detail.
     score=2*min(fine/3,2)+2*coverage+min(math.log1p(sharp)/7,2)+.10*math.log2(w*h)
-    return {"path":"/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"],"provider":c["provider"],"width":w,"height":h,"titleCheck":"ocr-title","menuSafe":True,"safeZone":list(SAFE_ZONE),"qualityVersion":QUALITY_VERSION,"score":round(score,4),"detail":round(sharp,2),"fineDetail":round(fine,4),"detailCoverage":round(coverage,4)}
+    return {"path":"/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"],"provider":c["provider"],"width":w,"height":h,"titleCheck":"ocr-title","menuSafe":True,"safeZone":list(SAFE_ZONE),"qualityVersion":QUALITY_VERSION,"dateCheck":DATE_POLICY,"score":round(score,4),"detail":round(sharp,2),"fineDetail":round(fine,4),"detailCoverage":round(coverage,4)}
 def lang_rank(c):
     return 2 if c.get("language") in ("en","eng") else 1 if c.get("language") in (None,"","00","null") else 0
 def audit(row):
@@ -278,11 +351,16 @@ elif current.status_code==404:
     sha=None;previous={"schemaVersion":1,"posters":{}}
 else:current.raise_for_status()
 posters=previous.get("posters",{})
+for entry in posters.values():
+    REJECTED_PATHS.update(entry.get("dateRejectedPaths",[]))
 for key,value in posters.items():
     if value.get("native") or value.get("best"):LEGACY[key]=value
 # Lock verified artwork independent of the textless registry. Retry unresolved titles.
-def hq(r):
+def base_hq(r):
     return bool(r and r.get("path") not in REJECTED_PATHS and r.get("menuSafe") is True and r.get("safeZone")==list(SAFE_ZONE) and r.get("titleCheck")=="ocr-title" and r.get("width",0)>=MIN_W and r.get("height",0)>=MIN_H and abs(r["width"]/r["height"]-16/9)<.08 and r.get("detail",0)>=MIN_DETAIL and r.get("qualityVersion")==QUALITY_VERSION and r.get("fineDetail",0)>=MIN_FINE_DETAIL and r.get("detailCoverage",0)>=MIN_DETAIL_COVERAGE)
+def hq(r):
+    return base_hq(r) and r.get("dateCheck")==DATE_POLICY
+
 def compatible(entry):
     best=entry.get("best") or {}
     native=entry.get("native") or {}
@@ -293,6 +371,7 @@ def compatible_legacy(entry):
 
 def needs_audit(row):
     old=posters.get(f"{row['media_type']}:{row['id']}",{})
+    if old.get("dateRepairPending"):return True
     if compatible(old):return False
     if any((old.get(field) or {}).get("path") in REJECTED_PATHS for field in ("best","native")):return True
     try:
@@ -300,24 +379,83 @@ def needs_audit(row):
         if old.get("qualityVersion")==QUALITY_VERSION and (datetime.now(timezone.utc)-last).total_seconds()<86400:return False
     except (ValueError,TypeError):pass
     return True
-todo=[r for r in rows if needs_audit(r)]
-# Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
-todo.sort(key=lambda r: (not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{})), f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY, f"{r['media_type']}:{r['id']}" in posters))
-todo=todo[:AUDIT_BATCH_SIZE]
-print("AUDIT_BATCH",json.dumps({"selected":len(todo),"batch_limit":AUDIT_BATCH_SIZE,"workers":AUDIT_WORKERS}),flush=True)
-if not todo and previous.get("qualityVersion")==QUALITY_VERSION:
-    print("ARTWORK_UNCHANGED: no eligible pending audits",flush=True)
-    raise SystemExit(0)
 # Publish incremental checkpoints; a long audit must not hide already
 # qualified artwork. Separate catalog means earlier sources remain untouched.
 def publish():
     global sha
-    out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"safeZone":list(SAFE_ZONE),"minimumWidth":MIN_W,"minimumHeight":MIN_H,"minimumDetail":MIN_DETAIL,"minimumFineDetail":MIN_FINE_DETAIL,"minimumDetailCoverage":MIN_DETAIL_COVERAGE,"scanPages":SCAN_PAGES,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/combined-trending-popular","chartCounts":chart_counts,"chartRows":rows,"providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
+    out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"datePolicy":DATE_POLICY,"safeZone":list(SAFE_ZONE),"minimumWidth":MIN_W,"minimumHeight":MIN_H,"minimumDetail":MIN_DETAIL,"minimumFineDetail":MIN_FINE_DETAIL,"minimumDetailCoverage":MIN_DETAIL_COVERAGE,"scanPages":SCAN_PAGES,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/combined-trending-popular","chartCounts":chart_counts,"chartRows":rows,"providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
     payload={"message":"Publish independent Apple TV Ultra HQ artwork checkpoint","content":base64.b64encode((json.dumps(out,separators=(",",":"),ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
     if sha:payload["sha"]=sha
     r=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=60);r.raise_for_status()
     result=r.json();sha=result["content"]["sha"]
     print("Published Ultra HQ checkpoint:",result["commit"]["sha"],"compatible:",sum(compatible(v) for v in posters.values()),flush=True)
+
+
+# Recheck existing v5 locks in-place, including titles outside today's charts.
+# Preserve the exact clean paths and existing quality measurements.
+# Rejected or unscannable records cannot be selected by the old v5 Rex client.
+def date_revalidate(task):
+    key,title,record=task
+    path=record["path"]
+    provider=record["provider"]
+    url="https://image.tmdb.org/t/p/original"+path if path.startswith("/") else path
+    try:
+        if not safe_url(url,provider):raise ValueError("Unapproved artwork URL")
+        date=scan_release_date(download(url),title)
+        if date:return key,path,None,"rejected",date
+        return key,path,{**record,"dateCheck":DATE_POLICY},"clean",None
+    except Exception as e:
+        return key,path,None,"unreadable",type(e).__name__
+
+tasks={}
+for key,entry in posters.items():
+    title=entry.get("title") or next((row["title"] for row in rows if key==f"{row['media_type']}:{row['id']}"),"")
+    for field in ("best","native"):
+        record=entry.get(field) or (entry.get("datePending") or {}).get(field)
+        if base_hq(record) and record.get("dateCheck")!=DATE_POLICY:
+            tasks[(key,record["path"])]=(key,title,record)
+if tasks:
+    counts={"clean":0,"rejected":0,"unreadable":0}
+    affected=set()
+    print("DATE_REAUDIT_START",len(tasks),flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=AUDIT_WORKERS) as pool:
+        for key,path,record,status,reason in pool.map(date_revalidate,tasks.values()):
+            counts[status]+=1
+            entry=posters[key]
+            pending=entry.setdefault("datePending",{})
+            for field in ("best","native"):
+                prior=entry.get(field) or pending.get(field)
+                if not prior or prior.get("path")!=path:continue
+                entry[field]=record
+                pending.pop(field,None)
+                if status=="unreadable":pending[field]=prior
+            if not pending:entry.pop("datePending",None)
+            if status=="rejected":
+                REJECTED_PATHS.add(path)
+                entry["dateRejectedPaths"]=sorted(set(entry.get("dateRejectedPaths",[]))|{path})
+                affected.add(key)
+                print(json.dumps({"DATE_LOCK_REJECTED":key,"title":entry.get("title"),"path":path,"date":reason}),flush=True)
+            elif status=="unreadable":
+                print(json.dumps({"DATE_LOCK_UNREADABLE":key,"path":path,"reason":reason}),flush=True)
+            if status!="clean" and not compatible(entry):entry["dateRepairPending"]=True
+    # A shared artwork path rejected by any scan must not leak through other entries.
+    for key,entry in posters.items():
+        for field in ("best","native"):
+            if (entry.get(field) or {}).get("path") in REJECTED_PATHS:
+                entry[field]=None
+                if not compatible(entry):entry["dateRepairPending"]=True
+        if compatible(entry):entry.pop("dateRepairPending",None)
+    print("DATE_REAUDIT_RESULT",json.dumps({**counts,"affected_titles":len(affected)}),flush=True)
+    publish()
+
+todo=[r for r in rows if needs_audit(r)]
+# Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
+todo.sort(key=lambda r: (not posters.get(f"{r['media_type']}:{r['id']}",{}).get("dateRepairPending"), not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{})), f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY, f"{r['media_type']}:{r['id']}" in posters))
+todo=todo[:AUDIT_BATCH_SIZE]
+print("AUDIT_BATCH",json.dumps({"selected":len(todo),"batch_limit":AUDIT_BATCH_SIZE,"workers":AUDIT_WORKERS}),flush=True)
+if not todo and previous.get("qualityVersion")==QUALITY_VERSION:
+    print("ARTWORK_UNCHANGED: no eligible pending audits",flush=True)
+    raise SystemExit(0)
 
 completed=0
 def revalidate(row):
@@ -356,8 +494,11 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=AUDIT_WORKERS) as pool:
             k,value=f.result()
             value["qualityVersion"]=QUALITY_VERSION
             prior=posters.get(k,{})
+            for field in ("dateRejectedPaths","datePending"):
+                if prior.get(field):value[field]=prior[field]
             for field in ("best","native"):
                 if hq(prior.get(field)):value[field]=prior[field]
+            if compatible(value):value.pop("datePending",None)
             posters[k]=value
             completed+=1
             if k==PRIORITY_KEY or completed%4==0 or (compatible(value) and not compatible(prior)):
