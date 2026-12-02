@@ -116,6 +116,7 @@ def download(u):
 
 # Date policy is independent of the existing v5 image-quality standard.
 DATE_POLICY=1
+TITLE_POLICY=2
 MONTH=r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
 DAY=r"(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?"
 YEAR=r"(?:19|20)\d{2}"
@@ -204,6 +205,71 @@ def fine_detail(im):
     coverage=sum(f>=MIN_FINE_DETAIL and g>=2 for f,g in patches)/len(patches)
     return detail,coverage
 
+def visible_title(im,title):
+    # Require prominent, spatially coherent title lettering, not isolated OCR noise.
+    h,w=im.shape[:2]
+    cw=min(w,round(h*16/9));ch=min(h,round(w*9/16))
+    cropped=im[(h-ch)//2:(h-ch)//2+ch,(w-cw)//2:(w-cw)//2+cw]
+    x1,y1,x2,y2=SAFE_ZONE
+    safe=cropped[round(ch*y1):round(ch*y2),round(cw*x1):round(cw*x2)]
+    scale=min(1,2200/safe.shape[1])
+    if scale<1:safe=cv2.resize(safe,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+    sh,sw=safe.shape[:2]
+    fullw=cw*scale;fullh=ch*scale
+    target=norm(title)
+    if not target:return None
+    short=len(target.replace(" ",""))<=3
+    tokens=target.split()
+    ok,buf=cv2.imencode(".png",safe)
+    if not ok:return None
+    evidence=[]
+    for mode in ("11","6","12"):
+        r=subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm",mode,"tsv"],input=buf.tobytes(),capture_output=True,timeout=30,env={**os.environ,"OMP_THREAD_LIMIT":"1"})
+        if r.returncode!=0:continue
+        lines={}
+        for raw in r.stdout.decode("utf-8","replace").splitlines()[1:]:
+            a=raw.split("\t",11)
+            if len(a)!=12 or a[0]!="5" or not norm(a[11]):continue
+            try:
+                x,y,bw,bh=map(int,a[6:10]);conf=float(a[10])
+                if conf<0 or bw<=0 or bh<=0:continue
+            except ValueError:continue
+            k=tuple(a[1:5]);lines.setdefault(k,[]).append((norm(a[11]),x,y,bw,bh,conf))
+        candidates=[]
+        for k,words in lines.items():
+            candidates.append(words)
+            # Permit stacked title lines in the same OCR block, not unrelated regions.
+            same=[v for j,v in lines.items() if j[:3]==k[:3] and j!=k and v[0][2]>words[0][2] and v[0][2]-words[-1][2]<=fullh*.16]
+            if not short:
+                candidates.extend([words+v for v in same])
+                if len(same)>1:candidates.append(words+sum(same,[]))
+        found=None
+        for words in candidates:
+            for start in range(len(words)):
+                for end in range(start+1,min(len(words),start+len(tokens)+3)+1):
+                    part=words[start:end]
+                    if " ".join(p[0] for p in part)!=target:continue
+                    if short and (start!=0 or end!=len(words)):continue
+                    confidence=sum(p[5] for p in part)/len(part)
+                    left=min(p[1] for p in part);right=max(p[1]+p[3] for p in part)
+                    top=min(p[2] for p in part);bottom=max(p[2]+p[4] for p in part)
+                    width=(right-left)/fullw;height=(bottom-top)/fullh
+                    letter_height=max(p[4] for p in part)/fullh
+                    if confidence<(75 if short else 65) or min(p[5] for p in part)<40:continue
+                    if width<(.025 if short else .075) or letter_height<(.045 if short else .032):continue
+                    if right>=sw or bottom>=sh or left<=0 or top<=0:continue
+                    found={"confidence":round(confidence,2),"width":round(width,4),"height":round(height,4),"letterHeight":round(letter_height,4),"mode":mode,"box":[round(left/fullw,4),round(top/fullh,4),round(right/fullw,4),round(bottom/fullh,4)]}
+                    break
+                if found:break
+            if found:break
+        if found:
+            evidence.append(found)
+            if not short:return {"passes":1,**found}
+            for p in evidence[:-1]:
+                if max(abs(a-b) for a,b in zip(p["box"],found["box"]))<.025:
+                    return {"passes":2,**found}
+    return None
+
 def assess(c,title):
     path="/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"]
     if path in REJECTED_PATHS:return None
@@ -221,25 +287,8 @@ def assess(c,title):
     if sharp<MIN_DETAIL:return None
     fine,coverage=fine_detail(cropped)
     if fine<MIN_FINE_DETAIL or coverage<MIN_DETAIL_COVERAGE:return None
-    # OCR only sharp, high-detail images, avoiding expensive OCR on rejects.
-    # OCR both sparse poster lettering and connected text. Confirm title, not just any text.
-    # Confirm the title survives the TV safe area, rather than only appearing near a clipped edge.
-    th,tw=thumb.shape[:2]
-    x1,y1,x2,y2=SAFE_ZONE
-    safe=thumb[round(th*y1):round(th*y2),round(tw*x1):round(tw*x2)]
-    ok,buf=cv2.imencode(".png",safe)
-    if not ok:return None
-    # Exact normalized title inside the crop: partial title or text below the
-    # dock never qualifies. Independent OCR passes cannot concatenate fragments.
-    verified=False
-    target=norm(title)
-    if not target:return None
-    for mode in ("11","6"):
-        r=subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm",mode],input=buf.tobytes(),capture_output=True,timeout=20,env={**os.environ,"OMP_THREAD_LIMIT":"1"})
-        if r.returncode==0 and re.search(r"\b"+re.escape(target)+r"\b",norm(r.stdout.decode("utf-8","replace"))):
-            verified=True
-            break
-    if not verified:return None
+    title_evidence=visible_title(im,title)
+    if not title_evidence:return None
     date=scan_release_date(im,title)
     if date:
         print(json.dumps({"DATE_REJECTED":path,"title":title,"date":date}),flush=True)
@@ -247,7 +296,7 @@ def assess(c,title):
     # Real original dimensions, then image detail. Never artificially upscale.
     # Prefer native UHD, then resolution and measured detail.
     score=2*min(fine/3,2)+2*coverage+min(math.log1p(sharp)/7,2)+.10*math.log2(w*h)
-    return {"path":"/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"],"provider":c["provider"],"width":w,"height":h,"titleCheck":"ocr-title","menuSafe":True,"safeZone":list(SAFE_ZONE),"qualityVersion":QUALITY_VERSION,"dateCheck":DATE_POLICY,"score":round(score,4),"detail":round(sharp,2),"fineDetail":round(fine,4),"detailCoverage":round(coverage,4)}
+    return {"path":"/"+c["url"].rsplit("/",1)[-1] if c["provider"]=="tmdb" else c["url"],"provider":c["provider"],"width":w,"height":h,"titleCheck":"ocr-title","titlePolicy":TITLE_POLICY,"titleEvidence":title_evidence,"menuSafe":True,"safeZone":list(SAFE_ZONE),"qualityVersion":QUALITY_VERSION,"dateCheck":DATE_POLICY,"score":round(score,4),"detail":round(sharp,2),"fineDetail":round(fine,4),"detailCoverage":round(coverage,4)}
 def lang_rank(c):
     return 2 if c.get("language") in ("en","eng") else 1 if c.get("language") in (None,"","00","null") else 0
 def artwork_fingerprint(url):
@@ -378,7 +427,7 @@ for key,value in posters.items():
 def base_hq(r):
     return bool(r and r.get("path") not in REJECTED_PATHS and r.get("menuSafe") is True and r.get("safeZone")==list(SAFE_ZONE) and r.get("titleCheck")=="ocr-title" and r.get("width",0)>=MIN_W and r.get("height",0)>=MIN_H and abs(r["width"]/r["height"]-16/9)<.08 and r.get("detail",0)>=MIN_DETAIL and r.get("qualityVersion")==QUALITY_VERSION and r.get("fineDetail",0)>=MIN_FINE_DETAIL and r.get("detailCoverage",0)>=MIN_DETAIL_COVERAGE)
 def hq(r):
-    return base_hq(r) and r.get("dateCheck")==DATE_POLICY
+    return base_hq(r) and r.get("dateCheck")==DATE_POLICY and r.get("titlePolicy")==TITLE_POLICY and bool(r.get("titleEvidence"))
 
 def compatible(entry):
     best=entry.get("best") or {}
@@ -407,7 +456,7 @@ def needs_audit(row):
 # qualified artwork. Separate catalog means earlier sources remain untouched.
 def publish():
     global sha
-    out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"datePolicy":DATE_POLICY,"safeZone":list(SAFE_ZONE),"minimumWidth":MIN_W,"minimumHeight":MIN_H,"minimumDetail":MIN_DETAIL,"minimumFineDetail":MIN_FINE_DETAIL,"minimumDetailCoverage":MIN_DETAIL_COVERAGE,"scanPages":SCAN_PAGES,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/combined-trending-popular","chartCounts":chart_counts,"chartRows":rows,"providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
+    out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"datePolicy":DATE_POLICY,"titlePolicy":TITLE_POLICY,"safeZone":list(SAFE_ZONE),"minimumWidth":MIN_W,"minimumHeight":MIN_H,"minimumDetail":MIN_DETAIL,"minimumFineDetail":MIN_FINE_DETAIL,"minimumDetailCoverage":MIN_DETAIL_COVERAGE,"scanPages":SCAN_PAGES,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/combined-trending-popular","chartCounts":chart_counts,"chartRows":rows,"providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
     payload={"message":"Publish independent Apple TV Ultra HQ artwork checkpoint","content":base64.b64encode((json.dumps(out,separators=(",",":"),ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
     if sha:payload["sha"]=sha
     r=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=60);r.raise_for_status()
@@ -425,9 +474,12 @@ def date_revalidate(task):
     url="https://image.tmdb.org/t/p/original"+path if path.startswith("/") else path
     try:
         if not safe_url(url,provider):raise ValueError("Unapproved artwork URL")
-        date=scan_release_date(download(url),title)
+        im=download(url)
+        evidence=visible_title(im,title)
+        if not evidence:return key,path,None,"rejected","visible title not verified"
+        date=scan_release_date(im,title)
         if date:return key,path,None,"rejected",date
-        return key,path,{**record,"dateCheck":DATE_POLICY},"clean",None
+        return key,path,{**record,"dateCheck":DATE_POLICY,"titlePolicy":TITLE_POLICY,"titleEvidence":evidence},"clean",None
     except Exception as e:
         return key,path,None,"unreadable",type(e).__name__
 
@@ -436,12 +488,12 @@ for key,entry in posters.items():
     title=entry.get("title") or next((row["title"] for row in rows if key==f"{row['media_type']}:{row['id']}"),"")
     for field in ("best","native"):
         record=entry.get(field) or (entry.get("datePending") or {}).get(field)
-        if base_hq(record) and record.get("dateCheck")!=DATE_POLICY:
+        if base_hq(record) and (record.get("dateCheck")!=DATE_POLICY or record.get("titlePolicy")!=TITLE_POLICY or not record.get("titleEvidence")):
             tasks[(key,record["path"])]=(key,title,record)
 if tasks:
     counts={"clean":0,"rejected":0,"unreadable":0}
     affected=set()
-    print("DATE_REAUDIT_START",len(tasks),flush=True)
+    print("TITLE_DATE_REAUDIT_START",len(tasks),flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=AUDIT_WORKERS) as pool:
         for key,path,record,status,reason in pool.map(date_revalidate,tasks.values()):
             counts[status]+=1
@@ -469,7 +521,7 @@ if tasks:
                 entry[field]=None
                 if not compatible(entry):entry["dateRepairPending"]=True
         if compatible(entry):entry.pop("dateRepairPending",None)
-    print("DATE_REAUDIT_RESULT",json.dumps({**counts,"affected_titles":len(affected)}),flush=True)
+    print("TITLE_DATE_REAUDIT_RESULT",json.dumps({**counts,"affected_titles":len(affected)}),flush=True)
     publish()
 
 
@@ -533,7 +585,7 @@ todo=[r for r in rows if needs_audit(r)]
 todo.sort(key=lambda r: (not posters.get(f"{r['media_type']}:{r['id']}",{}).get("dateRepairPending"), not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{})), f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY, f"{r['media_type']}:{r['id']}" in posters))
 todo=todo[:AUDIT_BATCH_SIZE]
 print("AUDIT_BATCH",json.dumps({"selected":len(todo),"batch_limit":AUDIT_BATCH_SIZE,"workers":AUDIT_WORKERS}),flush=True)
-if not todo and previous.get("qualityVersion")==QUALITY_VERSION:
+if not todo and previous.get("qualityVersion")==QUALITY_VERSION and previous.get("titlePolicy")==TITLE_POLICY:
     print("ARTWORK_UNCHANGED: no eligible pending audits",flush=True)
     raise SystemExit(0)
 
