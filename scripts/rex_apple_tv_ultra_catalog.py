@@ -549,9 +549,6 @@ elif current.status_code==404:
 else:current.raise_for_status()
 posters=previous.get("posters",{})
 for entry in posters.values():
-    if entry.get("dateRejectedPaths"):
-        entry["dateRejectedPaths"]=[p for p in entry["dateRejectedPaths"] if p not in USER_TITLE_REVIEW]
-        if not entry["dateRejectedPaths"]:entry.pop("dateRejectedPaths",None)
     REJECTED_PATHS.update(entry.get("dateRejectedPaths",[]))
 for key,value in posters.items():
     if value.get("native") or value.get("best"):LEGACY[key]=value
