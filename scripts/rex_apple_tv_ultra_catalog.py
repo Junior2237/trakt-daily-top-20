@@ -13,7 +13,7 @@ QUALITY_VERSION=5
 MIN_W,MIN_H,MIN_DETAIL=3840,2160,800
 MIN_FINE_DETAIL=0.95
 MIN_DETAIL_COVERAGE=0.25
-SCAN_PAGES=30
+SCAN_PAGES=100
 STANDARD_CANDIDATES=48
 DEEP_CANDIDATES=80
 AUDIT_BATCH_SIZE=48
@@ -581,7 +581,7 @@ def needs_audit(row):
     if any((old.get(field) or {}).get("path") in REJECTED_PATHS for field in ("best","native")):return True
     try:
         last=datetime.fromisoformat(old.get("checkedAt",""))
-        if old.get("qualityVersion")==QUALITY_VERSION and (datetime.now(timezone.utc)-last).total_seconds()<86400:return False
+        if old.get("qualityVersion")==QUALITY_VERSION and (datetime.now(timezone.utc)-last).total_seconds()<3*86400:return False
     except (ValueError,TypeError):pass
     return True
 # Publish incremental checkpoints; a long audit must not hide already
@@ -760,7 +760,14 @@ if focused:
 
 todo=[r for r in rows if needs_audit(r)]
 # Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
-todo.sort(key=lambda r: (not posters.get(f"{r['media_type']}:{r['id']}",{}).get("dateRepairPending"), not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{})), f"{r['media_type']}:{r['id']}"!=PRIORITY_KEY, f"{r['media_type']}:{r['id']}" in posters))
+def audit_order(row):
+    key=f"{row['media_type']}:{row['id']}"
+    old=posters.get(key,{})
+    # Recover flagged titles first; then explore unseen titles before routine
+    # retries of a large exhausted catalog. Rank order remains stable within bands.
+    return (not old.get("dateRepairPending"),key!=PRIORITY_KEY,key in posters,
+            not compatible_legacy(LEGACY.get(key,{})))
+todo.sort(key=audit_order)
 todo=todo[:AUDIT_BATCH_SIZE]
 print("AUDIT_BATCH",json.dumps({"selected":len(todo),"batch_limit":AUDIT_BATCH_SIZE,"workers":AUDIT_WORKERS}),flush=True)
 if not todo and previous.get("qualityVersion")==QUALITY_VERSION and previous.get("titlePolicy")==TITLE_POLICY:
@@ -811,7 +818,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=AUDIT_WORKERS) as pool:
             if compatible(value):value.pop("datePending",None)
             posters[k]=value
             completed+=1
-            if k==PRIORITY_KEY or completed%4==0 or (compatible(value) and not compatible(prior)):
+            if k==PRIORITY_KEY or completed%12==0 or (compatible(value) and not compatible(prior)):
                 publish()
         except Exception as e:
             print("Audit/checkpoint error:",type(e).__name__,flush=True)

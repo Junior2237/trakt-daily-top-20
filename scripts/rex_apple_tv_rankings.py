@@ -7,7 +7,7 @@ API="https://api.github.com/repos/Junior2237/rex-poster-test"
 FILE="apple_tv_combined_rankings.json"
 HEAD={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
 PUB={"Authorization":"Bearer "+os.environ["PUBLISH_TOKEN"].strip(),"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
-SCAN_PAGES=30
+SCAN_PAGES=100
 CHARTS=(("trending-movies","trending/movie/day","movie"),("trending-tv","trending/tv/day","tv"),("popular-movies","movie/popular","movie"),("popular-tv","tv/popular","tv"))
 def get(url,headers,params=None):
     for attempt in range(3):
@@ -50,7 +50,11 @@ r=requests.get(API+"/contents/"+FILE,headers=PUB,timeout=30)
 sha=None
 if r.status_code==200:
     entry=r.json();sha=entry["sha"]
-    previous=json.loads(base64.b64decode(entry["content"]))
+    content=entry.get("content")
+    if not content:
+        blob=get(API+"/git/blobs/"+sha,PUB)
+        content=blob["content"]
+    previous=json.loads(base64.b64decode(content))
     if all(previous.get(key)==value for key,value in out.items()):
         print("RANKINGS_UNCHANGED",len(rows),counts,flush=True)
         raise SystemExit(0)

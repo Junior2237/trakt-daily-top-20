@@ -45,12 +45,12 @@ jobs:
           # Bound the catch-up work but do not depend on a new cron event
           # for every batch. Each batch preserves the published checkpoints.
           deadline=$((SECONDS + 4500))
-          for batch in $(seq 1 18); do
+          for batch in $(seq 1 40); do
             if [ "$SECONDS" -ge "$deadline" ]; then
               echo "BACKFILL_TIME_LIMIT reached"
               break
             fi
-            echo "BACKFILL_BATCH $batch of 18"
+            echo "BACKFILL_BATCH $batch of 40"
             output=$(mktemp)
             python -u scripts/rex_apple_tv_ultra_catalog.py | tee "$output"
             if grep -q '^ARTWORK_UNCHANGED:' "$output"; then
