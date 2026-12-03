@@ -10,7 +10,7 @@ API="https://api.github.com/repos/Junior2237/rex-poster-test"
 FILE="apple_tv_ultra_landscapes.json"
 SAFE_ZONE=(.06,.08,.94,.64)
 QUALITY_VERSION=5
-MIN_W,MIN_H,MIN_DETAIL=3840,2160,800
+MIN_W,MIN_H,MIN_DETAIL=3840,2160,750
 MIN_FINE_DETAIL=0.95
 MIN_DETAIL_COVERAGE=0.25
 SCAN_PAGES=160
@@ -789,6 +789,110 @@ if focused:
                 print("FOCUSED_AUDIT_ERROR",json.dumps({"key":key,"type":type(exc).__name__}),flush=True)
     if focused_changed:publish()
 
+# One-time recheck of original TMDB files that narrowly missed the old detail
+# floor. Confirm each path in its own title's gallery before testing it.
+DETAIL_RECHECK_REV="detail-750-v1"
+DETAIL_NEAR_MISSES=[
+    ["movie:945729","A Haunting in Venice",["/7ztKVM19TvQAsqP11kzAVQ5iBNH.jpg","/qB9wshRySHgN2MibLOlsW6YalqD.jpg"]],
+    ["tv:240686","Legend of the Female General",["/haPeSEUetVw3uWJDUGO4u4qCO2Z.jpg","/gkL5XSsuLIia5vDOiC2I1N4fPpR.jpg"]],
+    ["tv:81499","A Million Little Things",["/wM9YSdKYabRHEWYjR2yNbjmg7J.jpg","/yfRQmxkp2VbaZpX5r4lHs1HPaHY.jpg"]],
+    ["movie:1079091","It Ends with Us",["/tCardHZJBzIeyx2ignXs3Q3WOgF.jpg","/5AibXjcDEWwJl2LQbBBLUnFentK.jpg"]],
+    ["movie:49040","The Bourne Legacy",["/gKbCRKm0SMV81u3lJ1FntlawRO5.jpg"]],
+    ["movie:426543","The Nutcracker and the Four Realms",["/h8AiSGd3lunBsTLv9BBZz1PNSxW.jpg"]],
+    ["movie:97630","Zero Dark Thirty",["/mCQYr5qbSKQUQ54sHn4T9lshMhq.jpg"]],
+    ["movie:3049","Ace Ventura: Pet Detective",["/g0bNrSLqc3pxdgeXXEIuqia66Hr.jpg","/rcLl5WitwEJGCuHHbjcM21uRsxd.jpg"]],
+    ["movie:1832","Dogma",["/qpR9SIoLnx1NFvVtmxRPNmKKZTu.jpg","/yZBesRy5FPeaFiS8iIIwEWK7YIr.jpg"]],
+    ["movie:580175","Another Round",["/6c8AKCXSIIPVgeSmzKygYWCg0wh.jpg"]],
+    ["movie:43949","Flipped",["/mYrsFj0AnPY9GxqeWnRMivRVEQj.jpg"]],
+    ["movie:1000837","I'm Still Here",["/txuLigJucFLp5c7CTzO6KANCwSE.jpg"]],
+    ["tv:2604","The Boondocks",["/7BC6fkd6ldjXFfzV75kzliZXX3S.jpg"]],
+    ["tv:1892","The Fresh Prince of Bel-Air",["/a5DqjlKF6gn1V83AuPNUyRov20D.jpg"]],
+    ["movie:949423","Pearl",["/zHkkwOUhrt7xLeicLDnByukcpIm.jpg"]],
+    ["movie:760329","The Smashing Machine",["/awZZZ0Plmlywwt79ZnL27c1JRak.jpg"]],
+    ["tv:29173","House Hunters International",["/1cetNqd1b6LaErJR7nSPVhfFklE.jpg"]],
+    ["movie:9021","The Santa Clause 2",["/k7COmdq2qHHAha6LrbfWEbknuey.jpg"]],
+    ["movie:2770","American Pie 2",["/sgU7YubDFMosoJQLtcrBCcEG1sq.jpg"]],
+    ["movie:184","Jackie Brown",["/iLsVyQwcJclokVB8eYWkWbPh6lW.jpg"]],
+    ["movie:539681","DC League of Super-Pets",["/lnY79IAPZgMaVdpmLqbkFiwUbIr.jpg","/tecCZQA0E3qHSPOTUMj3YQniT4.jpg"]],
+    ["movie:15080","Only Yesterday",["/l9TLswgdp3pE96zpNcQ2CZmZdS2.jpg"]],
+    ["movie:21484","Possession",["/xD4vGvOF5Gfm6aipu1YJv33yeoe.jpg"]],
+    ["movie:9679","Gone in Sixty Seconds",["/6OZuVRUxhxoOUPd8ge909V8JdqU.jpg"]],
+    ["movie:274167","Daddy's Home",["/dZRX2U7O44CsvCVZgoOovCOZRpT.jpg"]],
+    ["movie:520758","Chicken Run: Dawn of the Nugget",["/4myfviyJtIPG1Rb4ccC1LChTL0X.jpg","/rMZMObCQgjzKm8fADWKMWlaV7A7.jpg"]],
+    ["movie:535167","The Wandering Earth",["/3PjpT6wBsfXawa1PPTEkYGHRaYs.jpg","/3jKynKnUtRERxBFAcvZ8AvkTo4c.jpg"]],
+    ["movie:774752","The Guardians of the Galaxy Holiday Special",["/srAE3DtXy1Fk6lBYr25wgs28ZmW.jpg"]],
+    ["movie:138697","Don Jon",["/ngAg1H6ZaDIAdJtbXi6qm3vzcuI.jpg","/ptyJ9og3MI8BcqsYYADxkMpwJmN.jpg"]],
+    ["movie:739405","Operation Fortune: Ruse de Guerre",["/fjoUZgtwNie2nMwmNanGFjh3wkY.jpg","/sNnPbPopZxGO3s7Hd5qcqoMyLXl.jpg"]],
+    ["tv:71446","Money Heist",["/tIudPXmaWLs7nsgq4xJgfmMtn4o.jpg"]],
+    ["tv:59599","Trail of Lies",["/fDpi8OhAkki1z5wH3LVsU7UEDSM.jpg"]],
+    ["tv:2391","Tales from the Crypt",["/uJzPix3HlqgAEYJWAiFNDSESOxN.jpg"]],
+    ["movie:774370","Dog Man",["/n2xp8qZVXFNI1dWFvoyjaLnPhW4.jpg"]],
+    ["movie:375262","The Favourite",["/ekWMoBZ4B9rM60INZEh5FAD2HFR.jpg","/yikCt1ZMQwRV2X8Js4VsFeJ5IC8.jpg","/nWgWoVpeo7GBqnHUXXcaaZUgfI.jpg"]],
+    ["tv:3764","Hustle",["/u7BlXWazwRYQbnMTOmDKO6XkqyP.jpg"]],
+    ["movie:8856","The Karate Kid Part II",["/4SG1GD3evRbeQiLBGEhqC1PV0xZ.jpg"]],
+    ["tv:32815","Raising Hope",["/xXlLNolGH7mOxCDL62ulHOXRpz9.jpg"]],
+    ["movie:449176","Love, Simon",["/nJSPkq5dtASykhiYIZhpCX9Zgeq.jpg"]],
+    ["movie:496450","Miraculous: Ladybug & Cat Noir, The Movie",["/lxdIso0KshiqJdlKRIP9l8OIyER.jpg"]],
+    ["movie:72559","G.I. Joe: Retaliation",["/pEhXq18GVe1dg2ltplcxtGWfSje.jpg"]],
+    ["movie:59436","Midnight in Paris",["/10DLFEdFIa6DOBswrWyYRzE1oaW.jpg"]],
+    ["movie:385128","F9",["/4epzcO9HGbfc8BUJT0oNkL3rmCO.jpg","/1sy1nHdXTKNU3NjsfqemYAtoa7Y.jpg"]],
+    ["tv:94523","Magia Record: Puella Magi Madoka Magica Side Story",["/dSpn0O8RI19SxLBRTUxmVKVi40Y.jpg"]],
+    ["tv:10222","The Real Housewives of Orange County",["/sQ2xmICeLZapYJ3pqMVNUOy9As1.jpg","/jTzlpFzVl3mGhzbmeNOURzelJ8w.jpg","/zL3dY1Vilp6bLefWzq8nf5L7Trt.jpg"]],
+    ["tv:105971","Star Wars: The Bad Batch",["/4V10OBpGt6nUbl6F9IDj5hdHLg9.jpg"]],
+    ["tv:1567","CatDog",["/yKHeZmJTFOp4lbWQE0iRKqKhP5X.jpg","/vfDcQuXRuL5rV1EHmj3H5zl1EFN.jpg"]],
+    ["movie:68","Brazil",["/3fMLKb2yfMnXGhkWd695gdrspi8.jpg","/hkOuop9TijBFan9WuJxZS3Jrv7S.jpg"]],
+    ["movie:5548","RoboCop",["/hTDAWiohFTwJaKNcCNlsKs64bip.jpg"]],
+    ["movie:97020","RoboCop",["/hTDAWiohFTwJaKNcCNlsKs64bip.jpg"]],
+    ["movie:11360","Dumbo",["/5tFt6iuGnKapHl5tw0X0cKcnuVo.jpg","/gzdslihiPd1xWidF75XStDHCQVk.jpg"]],
+    ["movie:329996","Dumbo",["/5tFt6iuGnKapHl5tw0X0cKcnuVo.jpg","/gzdslihiPd1xWidF75XStDHCQVk.jpg"]],
+    ["movie:9387","Conan the Barbarian",["/zLhygImlTD5VmN8TeDFfP2qno3W.jpg"]],
+    ["movie:37430","Conan the Barbarian",["/zLhygImlTD5VmN8TeDFfP2qno3W.jpg"]],
+    ["movie:1454680","Hugo",["/wM14ZTuZjkWURfDsY8Wf68ZWthk.jpg"]],
+    ["movie:44826","Hugo",["/wM14ZTuZjkWURfDsY8Wf68ZWthk.jpg"]],
+]
+def recheck_detail_near_miss(job):
+    key,title,paths=job
+    kind,ident=key.split(":")
+    wanted=set(paths)
+    results=[]
+    for c in tmdb_gallery(kind,int(ident)):
+        if not c:continue
+        path="/"+c["url"].rsplit("/",1)[-1]
+        if path not in wanted:continue
+        wanted.remove(path)
+        found=assess(c,title,diagnostic=True)
+        if hq(found):results.append(found)
+    return key,title,max(results,key=lambda r:(r["score"],r["detail"],r["path"]),default=None)
+
+detail_jobs=[job for job in DETAIL_NEAR_MISSES
+             if not compatible(posters.get(job[0],{}))
+             and posters.get(job[0],{}).get("detailRecheck")!=DETAIL_RECHECK_REV]
+if detail_jobs:
+    detail_completed=0
+    print("DETAIL_RECHECK_START",json.dumps({"titleIds":len(detail_jobs),"cutoff":MIN_DETAIL}),flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futures={pool.submit(recheck_detail_near_miss,job):job[0] for job in detail_jobs}
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                key,title,native=future.result()
+                prior=posters.get(key,{})
+                value={**prior,"title":title,"detailRecheck":DETAIL_RECHECK_REV,
+                       "detailRecheckAt":datetime.now(timezone.utc).isoformat(),
+                       "detailRecheckStatus":"qualified" if native else "none_qualified"}
+                if native:
+                    value["native"]=native
+                    if not hq(value.get("best")):value["best"]=native
+                    value["qualityVersion"]=QUALITY_VERSION
+                    value.pop("dateRepairPending",None)
+                    value.pop("titleReviewPending",None)
+                posters[key]=value
+                detail_completed+=1
+                print("DETAIL_RECHECK_RESULT",json.dumps({"key":key,"title":title,
+                      "status":value["detailRecheckStatus"],"path":native and native["path"]}),flush=True)
+            except Exception as exc:
+                print("DETAIL_RECHECK_ERROR",json.dumps({"key":futures[future],"type":type(exc).__name__}),flush=True)
+    if detail_completed:publish()
+
 todo=[r for r in rows if needs_audit(r)]
 # Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
 def audit_order(row):
@@ -851,7 +955,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=AUDIT_WORKERS) as pool:
             k,value=f.result()
             value["qualityVersion"]=QUALITY_VERSION
             prior=posters.get(k,{})
-            for field in ("dateRejectedPaths","datePending","titleReviewPending","focusedAudit","focusedAuditStatus","focusedAuditAt"):
+            for field in ("dateRejectedPaths","datePending","titleReviewPending","focusedAudit","focusedAuditStatus","focusedAuditAt","detailRecheck","detailRecheckStatus","detailRecheckAt"):
                 if prior.get(field):value[field]=prior[field]
             for field in ("best","native"):
                 if hq(prior.get(field)):value[field]=prior[field]
