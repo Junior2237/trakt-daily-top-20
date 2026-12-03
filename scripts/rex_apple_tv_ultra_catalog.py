@@ -1,5 +1,5 @@
 """Independent Apple TV titled-artwork catalog; never edits textless artwork."""
-import os,re,json,time,base64,subprocess,unicodedata,concurrent.futures,math,threading
+import os,re,json,time,base64,subprocess,unicodedata,concurrent.futures,math,threading,copy
 from datetime import datetime,timezone
 from urllib.parse import urlparse,urljoin
 import requests,cv2,numpy as np
@@ -560,18 +560,23 @@ else:
         raise RuntimeError("One or more chart feeds are empty; retaining last valid catalog")
     rows=merge_charts([feed for label,feed in fetched])
 print("Combined charts:",chart_counts,"unique candidates:",len(rows),flush=True)
-current=requests.get(API+"/contents/"+FILE,headers=PUB,timeout=25)
-if current.status_code==200:
-    old=current.json();sha=old["sha"]
-    if old.get("content"):
-        previous=json.loads(base64.b64decode(old["content"]))
-    else:
-        blob=get(API+"/git/blobs/"+sha,PUB)
-        previous=json.loads(base64.b64decode(blob["content"]))
-elif current.status_code==404:
-    sha=None;previous={"schemaVersion":1,"posters":{}}
-else:current.raise_for_status()
-posters=previous.get("posters",{})
+def read_published_catalog():
+    current=requests.get(API+"/contents/"+FILE,headers=PUB,params={"ref":"main"},timeout=25)
+    if current.status_code==404:return None,{"schemaVersion":1,"posters":{}}
+    current.raise_for_status()
+    old=current.json()
+    version=old["sha"]
+    content=old.get("content")
+    if not content:content=get(API+"/git/blobs/"+version,PUB)["content"]
+    data=json.loads(base64.b64decode(content))
+    if data.get("schemaVersion")!=1 or not isinstance(data.get("posters"),dict):
+        raise RuntimeError("Refusing to overwrite an unexpected Rex catalog schema")
+    return version,data
+
+sha,previous=read_published_catalog()
+posters=previous["posters"]
+publish_base=copy.deepcopy(posters)
+published_this_batch=False
 for entry in posters.values():
     REJECTED_PATHS.update(entry.get("dateRejectedPaths",[]))
 for key,value in posters.items():
@@ -617,14 +622,60 @@ def needs_audit(row):
     return True
 # Publish incremental checkpoints; a long audit must not hide already
 # qualified artwork. Separate catalog means earlier sources remain untouched.
+def rebase_catalog_records(base,local,remote):
+    # Keep concurrently edited records authoritative; replay only the records
+    # whose remote copy is unchanged since this process last read/published.
+    missing=object()
+    merged=dict(remote)
+    kept_remote=0
+    for key in base.keys() | local.keys():
+        before=base.get(key,missing)
+        pending=local.get(key,missing)
+        if before==pending:continue
+        latest=remote.get(key,missing)
+        if latest!=before:
+            if latest!=pending:kept_remote+=1
+            continue
+        if pending is missing:merged.pop(key,None)
+        else:merged[key]=pending
+    return merged,kept_remote
+
 def publish():
-    global sha
-    out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"datePolicy":DATE_POLICY,"titlePolicy":TITLE_POLICY,"safeZone":list(SAFE_ZONE),"minimumWidth":MIN_W,"minimumHeight":MIN_H,"minimumDetail":MIN_DETAIL,"minimumFineDetail":MIN_FINE_DETAIL,"minimumDetailCoverage":MIN_DETAIL_COVERAGE,"scanPages":SCAN_PAGES,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/combined-trending-popular","chartCounts":chart_counts,"chartRows":rows,"providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
-    payload={"message":"Publish independent Apple TV Ultra HQ artwork checkpoint","content":base64.b64encode((json.dumps(out,separators=(",",":"),ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
-    if sha:payload["sha"]=sha
-    r=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=60);r.raise_for_status()
-    result=r.json();sha=result["content"]["sha"]
-    print("Published Ultra HQ checkpoint:",result["commit"]["sha"],"compatible:",sum(compatible(v) for v in posters.values()),flush=True)
+    global sha,publish_base,published_this_batch,rows,chart_counts
+    if published_this_batch and posters==publish_base:return
+    for attempt in range(5):
+        out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"datePolicy":DATE_POLICY,"titlePolicy":TITLE_POLICY,"safeZone":list(SAFE_ZONE),"minimumWidth":MIN_W,"minimumHeight":MIN_H,"minimumDetail":MIN_DETAIL,"minimumFineDetail":MIN_FINE_DETAIL,"minimumDetailCoverage":MIN_DETAIL_COVERAGE,"scanPages":SCAN_PAGES,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/combined-trending-popular","chartCounts":chart_counts,"chartRows":rows,"providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
+        payload={"message":"Publish independent Apple TV Ultra HQ artwork checkpoint","content":base64.b64encode((json.dumps(out,separators=(",",":"),ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
+        if sha:payload["sha"]=sha
+        response=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=60)
+        if response.status_code in (409,422) and attempt<4:
+            # An unrelated branch write can briefly conflict even when the file
+            # SHA is unchanged. When the file did change, replay safe edits.
+            time.sleep(min(2**attempt,8))
+            latest_sha,latest=read_published_catalog()
+            if response.status_code==422 and latest_sha==sha:response.raise_for_status()
+            if latest_sha is None and sha is not None:
+                raise RuntimeError("Catalog disappeared during publish; no overwrite attempted")
+            if latest.get("qualityVersion",0)>QUALITY_VERSION or latest.get("titlePolicy",0)>TITLE_POLICY or latest.get("datePolicy",0)>DATE_POLICY or latest.get("minimumDetail",MIN_DETAIL)<MIN_DETAIL:
+                raise RuntimeError("Newer catalog policy detected; no overwrite attempted")
+            merged,kept_remote=rebase_catalog_records(publish_base,posters,latest["posters"])
+            for entry in latest["posters"].values():
+                REJECTED_PATHS.update(entry.get("dateRejectedPaths",[]))
+            if latest.get("scanPages",0)>=SCAN_PAGES and latest.get("chartRows") and latest.get("chartCounts"):
+                rows,chart_counts=latest["chartRows"],latest["chartCounts"]
+            sha=latest_sha
+            publish_base=copy.deepcopy(latest["posters"])
+            posters.clear()
+            posters.update(merged)
+            print("CATALOG_PUBLISH_RETRY",json.dumps({"attempt":attempt+1,"keptRemoteEdits":kept_remote}),flush=True)
+            continue
+        response.raise_for_status()
+        result=response.json()
+        sha=result["content"]["sha"]
+        publish_base=copy.deepcopy(posters)
+        published_this_batch=True
+        print("Published Ultra HQ checkpoint:",result["commit"]["sha"],"compatible:",sum(compatible(v) for v in posters.values()),flush=True)
+        return
 
 
 # Recheck existing v5 locks in-place, including titles outside today's charts.
