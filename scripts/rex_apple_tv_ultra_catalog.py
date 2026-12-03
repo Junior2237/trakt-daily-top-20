@@ -102,7 +102,7 @@ USER_TITLE_REVIEW={
 
 # Paths reviewed against the full frame and the existing menu-safe crop.
 VISUAL_PILOT_REV="visual-title-pilot-v1"
-VISUAL_PILOT_JOBS=[["tv:203687","Bugs Bunny Builders","/fogJrNMYHRRlyBEXJ5JNn7Otikn.jpg"],["tv:201836","The Way Home","/bjD1UloH9usE7tnMVARLX8bFVtb.jpg"],["movie:9799","The Fast and the Furious","/iVpi0RR7wMrsuM5NXC6lzA7Fxab.jpg"],["movie:11667","Street Fighter","/kDJeufyEUsg1w7uFlxTf2uKigiF.jpg"],["movie:653","Nosferatu","/ibliI4dhs3hjmDAYEBqhB4pSA6n.jpg"],["tv:74321","Will & Grace","/s7LxtjukKglXZ1jBf26Bmgwxq27.jpg"],["tv:4454","Will & Grace","/s7LxtjukKglXZ1jBf26Bmgwxq27.jpg"],["tv:19614","It","/1VVeneRRPxfNzNHpIpku4gGERXK.jpg"]]
+VISUAL_PILOT_JOBS=[["tv:203687","Bugs Bunny Builders","/fogJrNMYHRRlyBEXJ5JNn7Otikn.jpg"],["tv:201836","The Way Home","/bjD1UloH9usE7tnMVARLX8bFVtb.jpg"],["movie:9799","The Fast and the Furious","/iVpi0RR7wMrsuM5NXC6lzA7Fxab.jpg"],["movie:11667","Street Fighter","/kDJeufyEUsg1w7uFlxTf2uKigiF.jpg"],["movie:653","Nosferatu","/ibliI4dhs3hjmDAYEBqhB4pSA6n.jpg"],["tv:74321","Will & Grace","/s7LxtjukKglXZ1jBf26Bmgwxq27.jpg"],["tv:4454","Will & Grace","/s7LxtjukKglXZ1jBf26Bmgwxq27.jpg"],["tv:19614","It","/1VVeneRRPxfNzNHpIpku4gGERXK.jpg"],["movie:1100782","Smile 2","/cz189Pb1NF4sqjtzVo9143BTNFS.jpg"],["movie:300671","13 Hours: The Secret Soldiers of Benghazi","/DFR0W7HUJUTKfnagXpptwFOJFp.jpg"],["movie:190859","American Sniper","/sD9ynT5hDvpAhOCia8InPo5TRne.jpg"],["movie:310131","The Witch","/g4mHSm5sultGaNKoSq1RIHKgjal.jpg"],["tv:228421","Average Joe","/nBlEHQOZAITRsrSkh6GAyCJvI4W.jpg"]]
 VISUAL_PILOT_TITLE={path:title for _,title,path in VISUAL_PILOT_JOBS}
 
 def user_title_evidence(path,title):
