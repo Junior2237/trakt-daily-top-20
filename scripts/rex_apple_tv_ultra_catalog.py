@@ -100,7 +100,14 @@ USER_TITLE_REVIEW={
   "/jYuLKepFfuqwnYf1nRRq1sOkYI7.jpg": "The Shield"
 }
 
+# Paths reviewed against the full frame and the existing menu-safe crop.
+VISUAL_PILOT_REV="visual-title-pilot-v1"
+VISUAL_PILOT_JOBS=[["tv:203687","Bugs Bunny Builders","/fogJrNMYHRRlyBEXJ5JNn7Otikn.jpg"],["tv:201836","The Way Home","/bjD1UloH9usE7tnMVARLX8bFVtb.jpg"],["movie:9799","The Fast and the Furious","/iVpi0RR7wMrsuM5NXC6lzA7Fxab.jpg"]]
+VISUAL_PILOT_TITLE={path:title for _,title,path in VISUAL_PILOT_JOBS}
+
 def user_title_evidence(path,title):
+    if VISUAL_PILOT_TITLE.get(path)==title:
+        return {"method":"visual-review","reviewed":True,"title":title,"source":VISUAL_PILOT_REV}
     if USER_TITLE_REVIEW.get(path)==title:
         return {"method":"user-visual","reviewed":True,"title":title,"source":"user-confirmed-revalidation-46902416739"}
     return None
@@ -587,6 +594,7 @@ def base_hq(r):
 def hq(r):
     if not (base_hq(r) and r.get("dateCheck")==DATE_POLICY and r.get("titlePolicy")==TITLE_POLICY):return False
     e=r.get("titleEvidence") or {}
+    if e.get("method")=="visual-review":return e.get("reviewed") is True and VISUAL_PILOT_TITLE.get(r["path"])==e.get("title")
     if e.get("method")=="user-visual":return e.get("reviewed") is True and USER_TITLE_REVIEW.get(r["path"])==e.get("title")
     return e.get("confidence",0)>=65 and e.get("width",0)>=.025 and e.get("letterHeight",0)>=.032 and e.get("passes",0)>=1
 
@@ -914,6 +922,34 @@ def recheck_detail_near_miss(job):
         found=assess(c,title,diagnostic=True)
         if hq(found):results.append(found)
     return key,title,max(results,key=lambda r:(r["score"],r["detail"],r["path"]),default=None)
+
+# Recheck only the reviewed original TMDB paths for unqualified chart titles.
+def recheck_visual_pilot():
+    ranked={f"{row['media_type']}:{row['id']}" for row in rows}
+    changed=False
+    for key,title,path in VISUAL_PILOT_JOBS:
+        prior=posters.get(key,{})
+        if key not in ranked or compatible(prior) or prior.get("visualPilot")==VISUAL_PILOT_REV:
+            continue
+        try:
+            _,_,native=recheck_detail_near_miss((key,title,[path]))
+        except Exception as exc:
+            print("VISUAL_PILOT_ERROR",json.dumps({"key":key,"type":type(exc).__name__}),flush=True)
+            continue
+        value={**prior,"title":title,"visualPilot":VISUAL_PILOT_REV,
+               "visualPilotStatus":"qualified" if native else "none_qualified"}
+        if native:
+            value["native"]=native
+            if not hq(value.get("best")):value["best"]=native
+            value["qualityVersion"]=QUALITY_VERSION
+            value.pop("dateRepairPending",None)
+            value.pop("titleReviewPending",None)
+        posters[key]=value
+        changed=True
+        print("VISUAL_PILOT_RESULT",json.dumps({"key":key,"title":title,
+              "status":value["visualPilotStatus"],"path":native and native["path"]}),flush=True)
+    if changed:publish()
+recheck_visual_pilot()
 
 detail_jobs=[job for job in DETAIL_NEAR_MISSES
              if not compatible(posters.get(job[0],{}))
