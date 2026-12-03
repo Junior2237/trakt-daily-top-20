@@ -7,7 +7,7 @@ API="https://api.github.com/repos/Junior2237/rex-poster-test"
 FILE="apple_tv_combined_rankings.json"
 HEAD={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
 PUB={"Authorization":"Bearer "+os.environ["PUBLISH_TOKEN"].strip(),"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
-SCAN_PAGES=100
+SCAN_PAGES=160
 CHARTS=(("trending-movies","trending/movie/day","movie"),("trending-tv","trending/tv/day","tv"),("popular-movies","movie/popular","movie"),("popular-tv","tv/popular","tv"))
 def get(url,headers,params=None):
     for attempt in range(3):
