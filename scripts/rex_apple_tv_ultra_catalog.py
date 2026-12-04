@@ -8,6 +8,20 @@ TMDB="https://api.themoviedb.org/3"
 PROD="https://raw.githubusercontent.com/Junior2237/rex-poster-test/refs/heads/main/"
 API="https://api.github.com/repos/Junior2237/rex-poster-test"
 FILE="apple_tv_ultra_landscapes.json"
+# User-requested exclusions scoped to the Apple TV titled poster feed.
+EXCLUDED_TITLES={
+    "movie:16871",  # Drag Me to Hell
+    "movie:8413",  # Event Horizon
+    "movie:713704",  # Evil Dead Rise
+    "movie:1461254",  # Salmokji: Whispering Water
+    "movie:11906",  # Suspiria
+    "movie:764",  # The Evil Dead
+    "movie:807172",  # The Exorcist: Believer
+}
+
+def eligible_chart_rows(rows):
+    return [row for row in rows if f"{row['media_type']}:{row['id']}" not in EXCLUDED_TITLES]
+
 SAFE_ZONE=(.06,.08,.94,.64)
 QUALITY_VERSION=5
 MIN_W,MIN_H,MIN_DETAIL=3840,2160,750
@@ -566,6 +580,7 @@ else:
     if any(not count for count in chart_counts.values()):
         raise RuntimeError("One or more chart feeds are empty; retaining last valid catalog")
     rows=merge_charts([feed for label,feed in fetched])
+rows=eligible_chart_rows(rows)
 print("Combined charts:",chart_counts,"unique candidates:",len(rows),flush=True)
 def read_published_catalog():
     current=requests.get(API+"/contents/"+FILE,headers=PUB,params={"ref":"main"},timeout=25)
@@ -583,6 +598,8 @@ def read_published_catalog():
 sha,previous=read_published_catalog()
 posters=previous["posters"]
 publish_base=copy.deepcopy(posters)
+for key in EXCLUDED_TITLES:
+    posters.pop(key,None)
 published_this_batch=False
 for entry in posters.values():
     REJECTED_PATHS.update(entry.get("dateRejectedPaths",[]))
@@ -670,11 +687,13 @@ def publish():
             for entry in latest["posters"].values():
                 REJECTED_PATHS.update(entry.get("dateRejectedPaths",[]))
             if latest.get("scanPages",0)>=SCAN_PAGES and latest.get("chartRows") and latest.get("chartCounts"):
-                rows,chart_counts=latest["chartRows"],latest["chartCounts"]
+                rows,chart_counts=eligible_chart_rows(latest["chartRows"]),latest["chartCounts"]
             sha=latest_sha
             publish_base=copy.deepcopy(latest["posters"])
             posters.clear()
             posters.update(merged)
+            for key in EXCLUDED_TITLES:
+                posters.pop(key,None)
             print("CATALOG_PUBLISH_RETRY",json.dumps({"attempt":attempt+1,"keptRemoteEdits":kept_remote}),flush=True)
             continue
         response.raise_for_status()
@@ -684,6 +703,11 @@ def publish():
         published_this_batch=True
         print("Published Ultra HQ checkpoint:",result["commit"]["sha"],"compatible:",sum(compatible(v) for v in posters.values()),flush=True)
         return
+
+
+# Apply requested removals immediately, before any potentially long artwork audits.
+if posters!=publish_base:
+    publish()
 
 
 # Recheck existing v5 locks in-place, including titles outside today's charts.
