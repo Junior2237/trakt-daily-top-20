@@ -39,6 +39,39 @@ def merge_charts(feeds):
             if key in seen:continue
             seen.add(key);merged.append(row)
     return merged
+def publish_rankings(out):
+    endpoint=API+"/contents/"+FILE
+    generated_at=datetime.now(timezone.utc)
+    encoded=base64.b64encode((json.dumps({**out,"generatedAt":generated_at.isoformat()},separators=(",",":"),ensure_ascii=False)+"\n").encode()).decode()
+    for attempt in range(5):
+        r=requests.get(endpoint,headers=PUB,params={"ref":"main"},timeout=30)
+        sha=None
+        if r.status_code==200:
+            entry=r.json();sha=entry["sha"]
+            content=entry.get("content")
+            if not content:
+                content=get(API+"/git/blobs/"+sha,PUB)["content"]
+            previous=json.loads(base64.b64decode(content))
+            if all(previous.get(key)==value for key,value in out.items()):
+                return "RANKINGS_UNCHANGED"
+            if attempt and all(key in previous for key in out):
+                try:
+                    newer=datetime.fromisoformat(previous.get("generatedAt",""))
+                    if newer.tzinfo is not None and newer>generated_at:
+                        return "RANKINGS_ALREADY_REFRESHED"
+                except (TypeError,ValueError):
+                    pass
+        elif r.status_code!=404:
+            r.raise_for_status()
+        payload={"message":"Refresh combined Apple TV rankings","content":encoded,"branch":"main"}
+        if sha:payload["sha"]=sha
+        r=requests.put(endpoint,headers=PUB,json=payload,timeout=30)
+        if r.status_code==409 and attempt<4:
+            print("RANKINGS_PUBLISH_CONFLICT: rereading the destination before retry",flush=True)
+            time.sleep(2**attempt)
+            continue
+        r.raise_for_status()
+        return "RANKINGS_PUBLISHED"
 assert [r["id"] for r in merge_charts([[{"id":1,"media_type":"movie"},{"id":3,"media_type":"movie"}],[{"id":2,"media_type":"tv"},{"id":1,"media_type":"movie"}]])]==[1,2,3]
 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
     fetched=list(pool.map(fetch_chart,CHARTS))
@@ -46,21 +79,4 @@ counts={label:len(feed) for label,feed in fetched}
 if any(not count for count in counts.values()):raise RuntimeError("Incomplete charts; retain previous ranking")
 rows=merge_charts([feed for _,feed in fetched])
 out={"schemaVersion":1,"scanPages":SCAN_PAGES,"chart":"tmdb/combined-trending-popular","chartCounts":counts,"chartRows":rows}
-r=requests.get(API+"/contents/"+FILE,headers=PUB,timeout=30)
-sha=None
-if r.status_code==200:
-    entry=r.json();sha=entry["sha"]
-    content=entry.get("content")
-    if not content:
-        blob=get(API+"/git/blobs/"+sha,PUB)
-        content=blob["content"]
-    previous=json.loads(base64.b64decode(content))
-    if all(previous.get(key)==value for key,value in out.items()):
-        print("RANKINGS_UNCHANGED",len(rows),counts,flush=True)
-        raise SystemExit(0)
-elif r.status_code!=404:r.raise_for_status()
-out["generatedAt"]=datetime.now(timezone.utc).isoformat()
-payload={"message":"Refresh combined Apple TV rankings","content":base64.b64encode((json.dumps(out,separators=(",",":"),ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
-if sha:payload["sha"]=sha
-r=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=30);r.raise_for_status()
-print("RANKINGS_PUBLISHED",len(rows),counts,flush=True)
+print(publish_rankings(out),len(rows),counts,flush=True)
