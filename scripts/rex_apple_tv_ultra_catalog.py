@@ -10,6 +10,7 @@ API="https://api.github.com/repos/Junior2237/rex-poster-test"
 FILE="apple_tv_ultra_landscapes.json"
 # User-requested exclusions scoped to the Apple TV titled poster feed.
 EXCLUDED_TITLES={
+    "tv:63174",  # Lucifer
     "movie:16871",  # Drag Me to Hell
     "movie:8413",  # Event Horizon
     "movie:713704",  # Evil Dead Rise
