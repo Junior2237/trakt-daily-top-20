@@ -10,12 +10,25 @@ PUB={"Authorization":"Bearer "+os.environ["PUBLISH_TOKEN"].strip(),"Accept":"app
 SCAN_PAGES=160
 CHARTS=(("trending-movies","trending/movie/day","movie"),("trending-tv","trending/tv/day","tv"),("popular-movies","movie/popular","movie"),("popular-tv","tv/popular","tv"))
 def get(url,headers,params=None):
-    for attempt in range(3):
-        r=requests.get(url,headers=headers,params=params,timeout=20)
-        if r.status_code==429 or r.status_code>=500:
-            time.sleep(2**attempt);continue
-        r.raise_for_status();return r.json()
-    raise RuntimeError("Chart provider unavailable")
+    attempts=5
+    for attempt in range(attempts):
+        try:
+            r=requests.get(url,headers=headers,params=params,timeout=20)
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.exceptions.ConnectionError,requests.exceptions.Timeout) as error:
+            if attempt+1==attempts:
+                raise
+            reason=type(error).__name__
+        else:
+            if (r.status_code not in (408,429) and r.status_code<500) or attempt+1==attempts:
+                r.raise_for_status()
+                return r.json()
+            reason=f"HTTP {r.status_code}"
+        page=(params or {}).get("page")
+        delay=2**(attempt+1)
+        print(f"RANKINGS_FETCH_RETRY: {url} page={page}: {reason}; retrying in {delay}s",flush=True)
+        time.sleep(delay)
 def fetch_chart(spec):
     label,endpoint,kind=spec
     rows=[];seen=set()
