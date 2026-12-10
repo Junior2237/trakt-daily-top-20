@@ -18,8 +18,21 @@ PIN=os.environ.get("TVDB_PIN","").strip()
 HOSTS={"tmdb":{"image.tmdb.org"},"fanart":{"assets.fanart.tv"},"tvmaze":{"static.tvmaze.com"},"tvdb":{"artworks.thetvdb.com","thetvdb.com","www.thetvdb.com"}}
 ALL=set().union(*HOSTS.values())
 cv2.setNumThreads(1)
+BATCH_SIZE=4
+MAX_TITLES=12
+SCAN_SECONDS=55*60
+deadline=math.inf
+
+class ScanBudgetExpired(Exception):
+    pass
+
+def check_budget():
+    if time.monotonic()>=deadline:
+        raise ScanBudgetExpired()
+
 def get(url,headers=None,params=None):
     for i in range(3):
+        check_budget()
         r=requests.get(url,headers=headers,params=params,timeout=25)
         if r.status_code==404:return None
         if r.status_code==429 or r.status_code>=500:
@@ -88,6 +101,7 @@ assert matches_title("A NETFLIX SERIES NOBODY WANTS THIS","Nobody Wants This")
 assert not matches_title("A NETFLIX SERIES COMING SOON","Nobody Wants This")
 def download(u):
     for i in range(4):
+        check_budget()
         if not safe_url(u):raise ValueError("Unapproved image URL")
         with requests.get(u,timeout=30,stream=True,allow_redirects=False) as r:
             if r.is_redirect:
@@ -96,6 +110,7 @@ def download(u):
             if not r.headers.get("Content-Type","").lower().startswith("image/"):raise ValueError("Not image")
             data=bytearray()
             for chunk in r.iter_content(65536):
+                check_budget()
                 data.extend(chunk)
                 if len(data)>28*1024*1024:raise ValueError("Image exceeds size limit")
         im=cv2.imdecode(np.frombuffer(data,dtype=np.uint8),cv2.IMREAD_COLOR)
@@ -121,6 +136,7 @@ def assess(c,title):
     target=norm(title)
     if not target:return None
     for mode in ("11","6"):
+        check_budget()
         r=subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm",mode],input=buf.tobytes(),capture_output=True,timeout=20)
         if r.returncode==0 and re.search(r"\b"+re.escape(target)+r"\b",norm(r.stdout.decode("utf-8","replace"))):
             verified=True
@@ -149,6 +165,7 @@ def audit(row):
             try:
                 verified=assess({"url":url,"provider":provider},title)
                 if verified and not any(x["path"]==verified["path"] for x in results):results.append(verified)
+            except ScanBudgetExpired:raise
             except Exception:pass
     # All providers were already queried for a prior candidate. For new or
     # unresolved titles, search the complete set of applicable providers.
@@ -157,6 +174,7 @@ def audit(row):
         native=next(c for c in results if c["provider"]=="tmdb")
         return key,{"title":title,"best":results[0],"native":native,"providers":old["providers"],"checkedAt":datetime.now(timezone.utc).isoformat(),"recheckedPrior":True}
     for provider,fn in [("tmdb",lambda:tmdb_gallery(kind,ident)),("tvmaze",lambda:maze_gallery(kind,ids)),("fanart",lambda:fanart_gallery(kind,ident,ids)),("tvdb",lambda:tvdb_gallery(kind,ids))]:
+        check_budget()
         try:
             candidates=[c for c in fn() if c]
             candidates.sort(key=lambda c:(lang_rank(c),c["width"]*c["height"],c["votes"]),reverse=True)
@@ -169,41 +187,59 @@ def audit(row):
                     verified=assess(c,title)
                     if verified:
                         results.append(verified);stats[provider]["verified"]+=1
+                except ScanBudgetExpired:raise
                 except Exception:continue
+        except ScanBudgetExpired:raise
         except Exception as e:
             stats[provider]={"status":"error: "+type(e).__name__,"discovered":0,"checked":0,"verified":0}
     results.sort(key=lambda c:(c["score"],c["width"]*c["height"],c["detail"],c["path"]),reverse=True)
     native=next((c for c in results if c["provider"]=="tmdb"),None)
+    check_budget()
     print(json.dumps({"key":key,"title":title,"providers":stats,"best":results[0] if results else None}),flush=True)
     return key,{"title":title,"best":results[0] if results else None,"native":native,"providers":stats,"checkedAt":datetime.now(timezone.utc).isoformat()}
 TVDB_HEADERS=None
-if TVDB:
-    try:
-        data={"apikey":TVDB}
-        if PIN:data["pin"]=PIN
-        r=requests.post("https://api4.thetvdb.com/v4/login",json=data,timeout=25);r.raise_for_status()
-        TVDB_HEADERS={"Authorization":"Bearer "+r.json()["data"]["token"],"Accept":"application/json"}
-    except Exception:print("TVDB login unavailable",flush=True)
-LEGACY=(get(PROD+"apple_tv_titled_landscapes.json") or {}).get("posters",{})
-# Independent HQ chart: never restrict eligibility to the textless artwork catalog.
-rows=[];seen=set()
-for page in range(1,11):
-    data=get(TMDB+"/trending/all/day",HEAD,{"language":"en-US","page":page}) or {}
-    for row in data.get("results",[]):
-        if row.get("media_type") not in ("movie","tv") or not row.get("id"):continue
-        key=f"{row['media_type']}:{row['id']}"
-        if key in seen:continue
-        seen.add(key);rows.append(row)
-    if page>=data.get("total_pages",10):break
-current=requests.get(API+"/contents/"+FILE,headers=PUB,timeout=25)
-if current.status_code==200:
-    old=current.json();sha=old["sha"]
-    previous=json.loads(base64.b64decode(old["content"]))
-elif current.status_code==404:
-    sha=None;previous={"schemaVersion":1,"posters":{}}
-else:current.raise_for_status()
-posters=previous.get("posters",{})
-# Lock verified artwork independent of the textless registry. Retry unresolved titles.
+LEGACY={}
+
+def load_inputs():
+    global TVDB_HEADERS,LEGACY
+    if TVDB:
+        try:
+            data={"apikey":TVDB}
+            if PIN:data["pin"]=PIN
+            r=requests.post("https://api4.thetvdb.com/v4/login",json=data,timeout=25);r.raise_for_status()
+            TVDB_HEADERS={"Authorization":"Bearer "+r.json()["data"]["token"],"Accept":"application/json"}
+        except Exception:print("TVDB login unavailable",flush=True)
+    LEGACY=(get(PROD+"apple_tv_titled_landscapes.json") or {}).get("posters",{})
+    rows=[];seen=set()
+    for page in range(1,11):
+        data=get(TMDB+"/trending/all/day",HEAD,{"language":"en-US","page":page}) or {}
+        for row in data.get("results",[]):
+            if row.get("media_type") not in ("movie","tv") or not row.get("id"):continue
+            key=row_key(row)
+            if key in seen:continue
+            seen.add(key);rows.append(row)
+        if page>=data.get("total_pages",10):break
+    return rows
+
+def row_key(row):
+    return f"{row['media_type']}:{row['id']}"
+
+def read_catalog():
+    r=requests.get(API+"/contents/"+FILE,headers=PUB,timeout=25)
+    if r.status_code==404:return None,{}
+    r.raise_for_status()
+    blob=r.json()
+    if blob.get("encoding")=="none":
+        data=requests.get(API+"/git/blobs/"+blob["sha"],headers=PUB,timeout=25)
+        data.raise_for_status()
+        encoded=data.json()["content"]
+    else:
+        encoded=blob["content"]
+    catalog=json.loads(base64.b64decode(encoded))
+    if catalog.get("schemaVersion")!=1 or not isinstance(catalog.get("posters"),dict):
+        raise ValueError("Unexpected published catalog")
+    return blob["sha"],catalog["posters"]
+
 def hq(r):
     return bool(r and r.get("menuSafe") is True and r.get("safeZone")==list(SAFE_ZONE) and r.get("titleCheck")=="ocr-title" and r.get("width",0)>=1920 and r.get("height",0)>=1080 and abs(r["width"]/r["height"]-16/9)<.08 and r.get("detail",0)>=250)
 def compatible(entry):
@@ -214,31 +250,87 @@ def compatible_legacy(entry):
     r=entry.get("native") or entry.get("best") or {}
     return r.get("provider")=="tmdb" and r.get("width",0)>=1920 and r.get("height",0)>=1080 and r.get("detail",0)>=250
 
-def needs_audit(row):
-    old=posters.get(f"{row['media_type']}:{row['id']}",{})
-    if compatible(old):return False
-    try:
-        last=datetime.fromisoformat(old.get("checkedAt",""))
-        if old.get("qualityVersion")==QUALITY_VERSION and (datetime.now(timezone.utc)-last).total_seconds()<86400:return False
-    except (ValueError,TypeError):pass
-    return True
-todo=[r for r in rows if needs_audit(r)]
-# Start with known HQ titles for a fast initial safe catalog, then deeper backfill.
-todo.sort(key=lambda r: not compatible_legacy(LEGACY.get(f"{r['media_type']}:{r['id']}",{})))
-todo=todo[:60]
-with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-    futures={pool.submit(audit,row):row for row in todo}
-    for f in concurrent.futures.as_completed(futures):
+def last_checked(entry):
+    try:return datetime.fromisoformat(entry.get("checkedAt","")).timestamp()
+    except (ValueError,TypeError,OverflowError):return 0
+
+def needs_audit(row,posters):
+    old=posters.get(row_key(row),{})
+    return not compatible(old) and (old.get("qualityVersion")!=QUALITY_VERSION or
+        time.time()-last_checked(old)>=86400)
+
+def merge_completed(posters,completed):
+    merged=dict(posters)
+    for key,value in completed.items():
+        prior=merged.get(key,{})
+        if compatible(prior) or last_checked(prior)>last_checked(value):
+            continue
+        value=dict(value,qualityVersion=QUALITY_VERSION)
+        for field in ("best","native"):
+            if hq(prior.get(field)) and (not hq(value.get(field)) or
+                prior[field].get("score",0)>value[field].get("score",0)):
+                value[field]=prior[field]
+        merged[key]=value
+    return merged
+
+def publish_checkpoint(completed):
+    for attempt in range(3):
+        sha,posts=read_catalog()
+        merged=merge_completed(posts,completed)
+        if merged==posts:return
+        out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"safeZone":list(SAFE_ZONE),"minimumWidth":1920,"minimumHeight":1080,"minimumDetail":250,"scanPages":10,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/trending/all/day","providers":["tmdb","tvdb","fanart","tvmaze"],"posters":merged}
+        body=base64.b64encode((json.dumps(out,indent=2,ensure_ascii=False)+"\n").encode()).decode()
+        payload={"message":"Checkpoint independent Apple TV menu-safe artwork scan","content":body,"branch":"main"}
+        if sha:payload["sha"]=sha
         try:
-            k,value=f.result()
-            value["qualityVersion"]=QUALITY_VERSION
-            prior=posters.get(k,{})
-            for field in ("best","native"):
-                if hq(prior.get(field)) and (not hq(value.get(field)) or prior[field].get("score",0)>value[field].get("score",0)):value[field]=prior[field]
-            posters[k]=value
-        except Exception as e:print("Title audit failed:",type(e).__name__,flush=True)
-out={"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"safeZone":list(SAFE_ZONE),"minimumWidth":1920,"minimumHeight":1080,"minimumDetail":250,"scanPages":10,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/trending/all/day","providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
-payload={"message":"Refresh independent Apple TV menu-safe landscape catalog","content":base64.b64encode((json.dumps(out,indent=2,ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
-if sha:payload["sha"]=sha
-r=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=60);r.raise_for_status()
-print("Published titled artwork catalog:",r.json()["commit"]["sha"],"verified:",sum(bool(v.get("best")) for v in posters.values()),flush=True)
+            r=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=45)
+        except (requests.ConnectionError,requests.Timeout):
+            if attempt==2:raise
+        else:
+            if 200<=r.status_code<300:
+                print("Published Menu-Safe checkpoint:",r.json()["commit"]["sha"],
+                    "completed titles:",len(completed),flush=True)
+                return
+            if attempt==2 or (r.status_code not in (409,422,429) and r.status_code<500):
+                r.raise_for_status()
+        time.sleep(2**attempt)
+    raise RuntimeError("Could not publish Menu-Safe checkpoint")
+
+def scan(rows,posters,run_audit=audit,publish=publish_checkpoint):
+    todo=[r for r in rows if needs_audit(r,posters)]
+    # Prefer titles without a checkpoint, so unresolved earlier titles cannot
+    # fill each run just because their 24-hour retry window elapsed.
+    todo.sort(key=lambda r:(last_checked(posters.get(row_key(r),{})),
+        not compatible_legacy(LEGACY.get(row_key(r),{}))))
+    todo=todo[:MAX_TITLES]
+    completed_count=0
+    for offset in range(0,len(todo),BATCH_SIZE):
+        try:check_budget()
+        except ScanBudgetExpired:break
+        with concurrent.futures.ThreadPoolExecutor(max_workers=BATCH_SIZE) as pool:
+            futures=[pool.submit(run_audit,row) for row in todo[offset:offset+BATCH_SIZE]]
+            batch={}
+            for f in concurrent.futures.as_completed(futures):
+                try:
+                    key,value=f.result()
+                    batch[key]=value
+                except ScanBudgetExpired:
+                    print("Title deferred to a later run: scan time budget reached",flush=True)
+                except Exception as e:print("Title audit failed:",type(e).__name__,flush=True)
+        if batch:
+            publish(batch)
+            completed_count+=len(batch)
+    return completed_count
+
+def main():
+    global deadline
+    deadline=time.monotonic()+SCAN_SECONDS
+    rows=load_inputs()
+    _,posters=read_catalog()
+    done=scan(rows,posters)
+    print("Menu-Safe run finished; completed titles:",done,flush=True)
+    if rows and not done and any(needs_audit(row,posters) for row in rows):
+        raise RuntimeError("No eligible audits completed; existing catalog retained")
+
+if __name__=="__main__":
+    main()
