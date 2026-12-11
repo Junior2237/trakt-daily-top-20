@@ -32,5 +32,8 @@ jobs:
       - name: Check current Trending titles and publish their own manifest
         env:
           TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          FANART_API_KEY: ${{ secrets.FANART_API_KEY }}
+          TVDB_API_KEY: ${{ secrets.TVDB_API_KEY }}
+          TVDB_PIN: ${{ secrets.TVDB_PIN }}
           PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN }}
         run: python -u scripts/rex_daily_trending_artwork.py
