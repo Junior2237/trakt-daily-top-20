@@ -1,0 +1,35 @@
+name: Rex Daily Trending Artwork
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rex-apple-tv-daily-trending.yml','scripts/rex_daily_trending_artwork.py']
+  schedule:
+    - cron: '7,27,47 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: rex-apple-tv-daily-trending-artwork
+  cancel-in-progress: false
+jobs:
+  daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and check image tools
+        run: |
+          python -m py_compile scripts/rex_daily_trending_artwork.py
+          python -m pip install requests opencv-python-headless==4.12.0.88 numpy==2.2.6
+          sudo apt-get update -qq
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-eng
+      - name: Check current Trending titles and publish their own manifest
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN }}
+        run: python -u scripts/rex_daily_trending_artwork.py
