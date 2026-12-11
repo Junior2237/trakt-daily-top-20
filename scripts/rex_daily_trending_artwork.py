@@ -5,8 +5,13 @@ from urllib.parse import urlparse, urljoin
 import cv2, numpy as np, requests
 
 TMDB = "https://api.themoviedb.org/3"
-HOSTS = {"tmdb": {"image.tmdb.org"}}
-ALL = HOSTS["tmdb"]
+HOSTS = {"tmdb":{"image.tmdb.org"}, "tvmaze":{"static.tvmaze.com"},
+         "fanart":{"assets.fanart.tv"}, "tvdb":{"artworks.thetvdb.com","thetvdb.com","www.thetvdb.com"}}
+ALL = set().union(*HOSTS.values())
+FAN = ""
+TVDB_HEADERS = None
+PROVIDER_REVISION = 2
+ALT_LIMIT = 2
 OCR_SLOTS = threading.BoundedSemaphore(4)
 HEAD = {}
 cv2.setNumThreads(1)
@@ -365,9 +370,114 @@ def publish_manifest(headers, sha, value):
     r.raise_for_status()
     print("Published daily Trending artwork:", r.json()["commit"]["sha"], flush=True)
 
+def maze_gallery(kind,ids):
+    if kind!="tv":return []
+    imdb=ids.get("imdb_id");tvdb=ids.get("tvdb_id")
+    if not imdb and not tvdb:return []
+    show=get("https://api.tvmaze.com/lookup/shows",params={"imdb":imdb} if imdb else {"thetvdb":tvdb})
+    if not show:return []
+    ext=show.get("externals") or {}
+    if not ((imdb and ext.get("imdb")==imdb) or (tvdb and ext.get("thetvdb")==tvdb)):return []
+    data=get(f"https://api.tvmaze.com/shows/{show['id']}/images") or []
+    out=[]
+    for p in data:
+        o=(p.get("resolutions") or {}).get("original") or {}
+        if p.get("type") in ("background","banner"):out.append(candidate("tvmaze",o.get("url"),None,o.get("width"),o.get("height")))
+    return out
+
+def fanart_gallery(kind,ident,ids):
+    if not FAN:raise RuntimeError("Fanart credential missing")
+    remote=ident if kind=="movie" else ids.get("tvdb_id")
+    if not remote:return []
+    data=get(f"https://webservice.fanart.tv/v3/{'movies' if kind=='movie' else 'tv'}/{remote}",params={"api_key":FAN}) or {}
+    categories=("moviethumb","moviebackground") if kind=="movie" else ("tvthumb","showbackground")
+    return [candidate("fanart",p.get("url"),p.get("lang"),votes=p.get("likes")) for category in categories for p in data.get(category,[])]
+
+def tvdb_gallery(kind,ids):
+    if not TVDB_HEADERS:raise RuntimeError("TVDB credential missing")
+    remote=ids.get("tvdb_id") if kind=="tv" else None
+    if not remote and ids.get("imdb_id"):
+        data=get("https://api4.thetvdb.com/v4/search/remoteid/"+ids["imdb_id"],TVDB_HEADERS) or {}
+        entity="series" if kind=="tv" else "movie"
+        found={r[entity]["id"] for r in (data.get("data") or []) if isinstance(r,dict) and isinstance(r.get(entity),dict) and r[entity].get("id")}
+        if len(found)==1:remote=next(iter(found))
+    if not remote:return []
+    data=get(f"https://api4.thetvdb.com/v4/{'series' if kind=='tv' else 'movies'}/{remote}/extended",TVDB_HEADERS) or {}
+    return [candidate("tvdb",p.get("image"),p.get("language"),p.get("width"),p.get("height"),p.get("score")) for p in ((data.get("data") or {}).get("artworks") or []) if not p.get("width") or not p.get("height") or abs(float(p["width"])/float(p["height"])-16/9)<.08]
+
+def candidate_key(candidate):
+    # Keep existing TMDB progress compatible; external URLs are cross-provider unique.
+    return candidate["url"].rsplit("/",1)[-1] if candidate["provider"]=="tmdb" else candidate["url"]
+
+def other_galleries(kind,ident):
+    ids = get(f"{TMDB}/{kind}/{ident}/external_ids",HEAD) or {}
+    return {
+        "tvmaze": lambda:maze_gallery(kind,ids),
+        "fanart": lambda:fanart_gallery(kind,ident,ids),
+        "tvdb": lambda:tvdb_gallery(kind,ids),
+    }
+
+def alternate(candidate):
+    return bool(candidate and candidate.get("provider") in {"tvmaze","fanart","tvdb"}
+                and safe_url(candidate.get("path"),candidate["provider"])
+                and candidate.get("qualityVersion")==QUALITY_VERSION
+                and candidate.get("titlePolicy")==TITLE_POLICY
+                and candidate.get("dateCheck")==1 and candidate.get("menuSafe") is True
+                and candidate.get("safeZone")==list(SAFE_ZONE)
+                and candidate.get("width",0)>=MIN_W and candidate.get("height",0)>=MIN_H
+                and abs(candidate["width"]/candidate["height"]-16/9)<.08
+                and candidate.get("detail",0)>=MIN_DETAIL and candidate.get("fineDetail",0)>=MIN_FINE_DETAIL
+                and candidate.get("detailCoverage",0)>=MIN_DETAIL_COVERAGE
+                and isinstance(candidate.get("titleEvidence"),dict))
+
+def audit_alternates(kind,ident,title,prior,now):
+    state = dict(prior.get("alternates",{}))
+    for source,load in other_galleries(kind,ident).items():
+        previous = state.get(source,{})
+        if alternate(previous.get("best")) or (previous.get("complete") and now-previous.get("checked",0)<RESCAN_SECONDS):
+            continue
+        if (source=="tvmaze" and kind!="tv") or (source=="fanart" and not FAN) or (source=="tvdb" and not TVDB_HEADERS):
+            state[source]={"status":"not applicable" if source=="tvmaze" else "unavailable","checked":now,
+                           "complete":True,"candidateCount":0}
+            continue
+        try:
+            candidates={}
+            for c in load():
+                if not c or c.get("language") not in (None,"","en","eng","00","null"): continue
+                w,h=c["width"],c["height"]
+                if (w and w<MIN_W) or (h and h<MIN_H) or (w and h and abs(w/h-16/9)>=.08):continue
+                candidates[c["url"]]=c
+            seen=set(previous.get("tried",[])) if not previous.get("complete") else set()
+            pool=sorted(candidates.values(),key=lambda c:(c.get("language") not in ("en","eng"),-c["width"]*c["height"],-c["votes"],c["url"]))
+            remaining=[c for c in pool if candidate_key(c) not in seen]
+            best=None
+            for c in remaining[:ALT_LIMIT]:
+                try:
+                    art=assess(c,title)
+                except RuntimeError:
+                    continue
+                seen.add(candidate_key(c))
+                if alternate(art):
+                    best=art
+                    break
+            state[source]={"status":"verified" if best else "checked","checked":now,"candidateCount":len(pool),
+                           "tried":sorted(seen)[-120:],"complete":bool(best) or all(candidate_key(c) in seen for c in remaining)}
+            if best: state[source]["best"]=best
+        except Exception as exc:
+            state[source]={**previous,"status":"retry","checked":now,"complete":False}
+            print("Alternate source will retry:",source,kind,ident,type(exc).__name__,flush=True)
+    return state
+
 def audit_today(row, prior, now):
     key, title = row["key"],row["title"]
     kind, ident = key.split(":")
+    try:
+        alternatives=audit_alternates(kind,int(ident),title,prior,now)
+    except Exception as exc:
+        alternatives=dict(prior.get("alternates",{}))
+        print("Alternate lookups will retry:",key,type(exc).__name__,flush=True)
+    provider_state={"providerRevision":PROVIDER_REVISION,"alternates":alternatives}
+    alternate_pending=len(alternatives)!=3 or any(not a.get("complete") for a in alternatives.values())
     eligible = {}
     for c in tmdb_gallery(kind, int(ident)):
         if not c: continue
@@ -385,9 +495,10 @@ def audit_today(row, prior, now):
         except RuntimeError:
             continue
         if result and native(result):
-            return {"lastSeen":now,"checked":now,"title":title,"complete":True,"auto":result}
+            return {"lastSeen":now,"checked":now,"title":title,"complete":True,"auto":result,**provider_state}
         tried.add(c["url"].rsplit("/",1)[-1])
-    return {"lastSeen":now,"checked":now,"title":title,"complete":all(c["url"].rsplit("/",1)[-1] in tried for c in remaining),"tried":sorted(tried)[-320:]}
+    return {"lastSeen":now,"checked":now,"title":title,"complete":not alternate_pending and all(c["url"].rsplit("/",1)[-1] in tried for c in remaining),
+            "tried":sorted(tried)[-320:],**provider_state}
 
 def prepare(chart, old, available, now):
     entries = {k:v for k,v in old.items() if v.get("lastSeen",0) >= now - 14*86400}
@@ -405,7 +516,7 @@ def prepare(chart, old, available, now):
         approved = available.get(key) or {}
         if native(earlier.get("auto")) or native(approved.get("native")) or native(approved.get("best")):
             continue
-        if earlier.get("complete") and now - earlier.get("checked",0) < RESCAN_SECONDS:
+        if earlier.get("providerRevision") == PROVIDER_REVISION and earlier.get("complete") and now - earlier.get("checked",0) < RESCAN_SECONDS:
             continue
         pending.append(row)
     # Never let large galleries at rank one starve new Trending arrivals.
@@ -413,7 +524,20 @@ def prepare(chart, old, available, now):
     return entries, pending[:SCAN_LIMIT]
 
 def main():
-    global HEAD
+    global HEAD,FAN,TVDB_HEADERS
+    FAN=os.environ.get("FANART_API_KEY","").strip()
+    tvdb=os.environ.get("TVDB_API_KEY","").strip()
+    TVDB_HEADERS=None
+    if tvdb:
+        try:
+            body={"apikey":tvdb}
+            pin=os.environ.get("TVDB_PIN","").strip()
+            if pin:body["pin"]=pin
+            login=requests.post("https://api4.thetvdb.com/v4/login",json=body,timeout=12)
+            login.raise_for_status()
+            TVDB_HEADERS={"Authorization":"Bearer "+login.json()["data"]["token"],"Accept":"application/json"}
+        except Exception:
+            print("TVDB login unavailable; other sources continue",flush=True)
     HEAD = {"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
     github = {"Authorization":"Bearer "+os.environ["PUBLISH_TOKEN"].strip(),"Accept":"application/vnd.github+json"}
     now = int(time.time())
@@ -442,7 +566,9 @@ def main():
         stock = available.get(key) or {}
         for record in (prior.get("auto"),stock.get("best"),stock.get("native")):
             if native(record):
-                artwork[key] = {"native":record,"best":record}
+                confirmed=[a.get("best") for a in prior.get("alternates",{}).values() if alternate(a.get("best"))]
+                cover=max([record]+confirmed,key=lambda a:a.get("score",0))
+                artwork[key] = {"native":record,"best":cover}
                 break
     manifest = {"schemaVersion":1,"qualityVersion":QUALITY_VERSION,"titlePolicy":TITLE_POLICY,
                 "generatedAt":datetime.now(timezone.utc).isoformat(),"chart":chart,"entries":entries,
