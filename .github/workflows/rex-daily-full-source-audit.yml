@@ -1,0 +1,126 @@
+name: Rex Daily Trending Full Alternate Artwork Audit
+on:
+  push:
+    branches: [rex-daily-source-audit-20261211]
+    paths: ['.github/workflows/rex-daily-full-source-audit.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 029b88192c13e0422c334e7db6366938e17a1d96
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install artwork tools
+        run: |
+          python -m pip install requests opencv-python-headless==4.12.0.88 numpy==2.2.6
+          sudo apt-get update -qq
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-eng
+      - name: Verify missing titles with alternate artwork sources
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          FANART_API_KEY: ${{ secrets.FANART_API_KEY }}
+          TVDB_API_KEY: ${{ secrets.TVDB_API_KEY }}
+          TVDB_PIN: ${{ secrets.TVDB_PIN }}
+        run: |
+          python -u - <<'PYTHON'
+          import concurrent.futures as cf
+          import json
+          import os
+          import sys
+          from datetime import datetime, timezone
+          sys.path.insert(0,"scripts")
+          import rex_daily_trending_artwork as s
+
+          s.HEAD={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
+          s.FAN=os.environ.get("FANART_API_KEY","").strip()
+          tvdb=os.environ.get("TVDB_API_KEY","").strip()
+          if tvdb:
+              try:
+                  body={"apikey":tvdb}
+                  if os.environ.get("TVDB_PIN","").strip():body["pin"]=os.environ["TVDB_PIN"].strip()
+                  r=s.requests.post("https://api4.thetvdb.com/v4/login",json=body,timeout=15)
+                  r.raise_for_status()
+                  s.TVDB_HEADERS={"Authorization":"Bearer "+r.json()["data"]["token"],"Accept":"application/json"}
+              except Exception:
+                  print("DAILY_AUDIT_TVDB_LOGIN_UNAVAILABLE",flush=True)
+
+          def emit(label,obj):
+              print(label,json.dumps(obj,ensure_ascii=True,separators=(",",":")),flush=True)
+
+          manifest=s.get("https://raw.githubusercontent.com/Junior2237/rex-poster-test/main/apple_tv_today_trending_artwork.json")
+          if not manifest or manifest.get("schemaVersion")!=1 or manifest.get("qualityVersion")!=5 or manifest.get("titlePolicy")!=2:
+              raise RuntimeError("Cannot establish current eligible artwork")
+          shared=s.get(s.CATALOG)
+          if not shared or shared.get("qualityVersion")!=5 or shared.get("titlePolicy")!=2:
+              raise RuntimeError("Cannot establish existing catalog coverage")
+          chart=s.daily_chart()
+          if not chart:raise RuntimeError("Empty daily Trending chart")
+          known={"movie:1437511","movie:1300968"}
+          for row in chart:
+              key=row["key"]
+              for stock in (manifest.get("posters",{}).get(key,{}),shared.get("posters",{}).get(key,{})):
+                  if any(s.native(stock.get(k)) for k in ("best","native")):known.add(key)
+          missing=[r for r in chart if r["key"] not in known and r["key"] not in s.EXCLUDED_TITLES]
+          emit("DAILY_AUDIT_START",{"at":datetime.now(timezone.utc).isoformat(),"chart":len(chart),"missing":len(missing),"known":[r["title"] for r in chart if r["key"] in known],"titles":[r["title"] for r in missing]})
+
+          def one(row):
+              kind,id=row["key"].split(":")
+              title=row["title"]
+              result={"key":row["key"],"title":title,"rank":row["rank"],"sources":{}}
+              try: providers=s.other_galleries(kind,int(id))
+              except Exception as exc:
+                  result["lookupError"]=type(exc).__name__
+                  return result
+              for name,fetch in providers.items():
+                  if name=="tvmaze" and kind!="tv":
+                      result["sources"][name]={"status":"not applicable"}
+                      continue
+                  if (name=="fanart" and not s.FAN) or (name=="tvdb" and not s.TVDB_HEADERS):
+                      result["sources"][name]={"status":"unavailable"}
+                      continue
+                  summary={"status":"checked","listed":0,"knownTooSmall":0,"probed":0,"errors":0,"passes":[]}
+                  result["sources"][name]=summary
+                  try:
+                      candidates={c["url"]:c for c in fetch() if c}
+                      summary["listed"]=len(candidates)
+                  except Exception as exc:
+                      summary["status"]="lookup error:"+type(exc).__name__
+                      continue
+                  pool=[]
+                  for c in candidates.values():
+                      w,h=c["width"],c["height"]
+                      if (w and w<s.MIN_W) or (h and h<s.MIN_H) or (w and h and abs(w/h-16/9)>=.08):
+                          summary["knownTooSmall"]+=1
+                      elif c.get("language") in (None,"","en","eng","00","null"):
+                          pool.append(c)
+                  pool.sort(key=lambda c:(c.get("language") not in ("en","eng"),-c["width"]*c["height"],-c["votes"],c["url"]))
+                  summary["pool"]=len(pool)
+                  for c in pool:
+                      summary["probed"]+=1
+                      try:
+                          record=s.assess(c,title)
+                      except RuntimeError:
+                          summary["errors"]+=1
+                          continue
+                      if s.alternate(record):
+                          summary["passes"].append({k:record[k] for k in ("path","provider","width","height","detail")})
+                          break
+              return result
+
+          with cf.ThreadPoolExecutor(max_workers=8) as pool:
+              jobs=[pool.submit(one,row) for row in missing]
+              records=[]
+              for future in cf.as_completed(jobs):
+                  item=future.result()
+                  records.append(item)
+                  emit("DAILY_AUDIT_TITLE",item)
+          records.sort(key=lambda r:r["rank"])
+          emit("DAILY_AUDIT_DONE",{"checked":len(records),"verified":[{"title":r["title"],"results":[p for src in r["sources"].values() for p in src.get("passes",[])]} for r in records if any(src.get("passes") for src in r["sources"].values())]})
+          PYTHON
