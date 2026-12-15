@@ -46,7 +46,8 @@ def text_found(im):
     if not ok:raise RuntimeError("OCR input")
     for psm in ("11","12"):
         out=subprocess.run(["tesseract","stdin","stdout","--psm",psm,"tsv"],input=png.tobytes(),
-                           stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=12,check=True)
+                           stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=18,check=True,
+                           env={**os.environ,"OMP_THREAD_LIMIT":"1"})
         for row in csv.DictReader(io.StringIO(out.stdout.decode("utf8",errors="replace")),delimiter="\t"):
             word=row.get("text") or ""
             if float(row.get("conf") or -1)>=53 and len(re.findall(r"\w",word))>=3:
@@ -167,7 +168,7 @@ def scan(row):
     return ("qualified",hit) if hit else ("no verified 4K textless still with safe placement",None)
 
 def gh(method,path,body=None):
-    r=requests.request(method,ROOT+path,headers={"Authorization":"Bearer "+os.environ["PUBLISH_TOKEN"],
+    r=requests.request(method,ROOT+path,headers={"Authorization":"Bearer "+os.environ["PUBLISH_TOKEN"].strip(),
                        "Accept":"application/vnd.github+json"},json=body,timeout=40)
     r.raise_for_status()
     return r.json()
@@ -179,15 +180,20 @@ def publish(manifest,art):
     head=gh("GET",f"/git/ref/heads/{BRANCH}")["object"]["sha"]
     tree=gh("GET",f"/git/commits/{head}")["tree"]["sha"]
     files=[{"path":k,"mode":"100644","type":"blob","sha":blob(v)} for k,v in art.items()]
-    files.append({"path":MANIFEST,"mode":"100644","type":"blob","content":json.dumps(manifest,separators=(",",":"))+"\n"})
+    payload=(json.dumps(manifest,separators=(",",":"))+"\n").encode()
+    manifest_blob=blob(payload)
+    files.append({"path":MANIFEST,"mode":"100644","type":"blob","sha":manifest_blob})
     tr=gh("POST","/git/trees",{"base_tree":tree,"tree":files})["sha"]
     sha=gh("POST","/git/commits",{"tree":tr,"parents":[head],"message":"Refresh Rex Trending title-logo fallback"})["sha"]
     ref=gh("PATCH",f"/git/refs/heads/{BRANCH}",{"sha":sha,"force":False})
     if ref["object"]["sha"]!=sha:raise RuntimeError("Publish receipt mismatch")
     for attempt in range(4):
         try:
-            got=shared.get(RAW+BRANCH+"/"+MANIFEST,params={"v":sha})
-            if got==manifest:
+            receipt=gh("GET",f"/git/commits/{sha}")
+            tree_receipt=gh("GET",f"/git/trees/{receipt['tree']['sha']}")
+            published=next((x for x in tree_receipt["tree"] if x["path"]==MANIFEST),{})
+            got=gh("GET",f"/git/blobs/{manifest_blob}")
+            if published.get("sha")==manifest_blob and base64.b64decode(got["content"])==payload:
                 print("Published and verified",sha,flush=True)
                 return
         except requests.RequestException:pass
@@ -196,12 +202,12 @@ def publish(manifest,art):
 
 def main():
     cv2.setNumThreads(1)
-    shared.HEAD={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"],"Accept":"application/json"}
-    token=os.environ.get("TVDB_API_KEY")
+    shared.HEAD={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
+    token=os.environ.get("TVDB_API_KEY","").strip()
     if token:
         try:
             req={"apikey":token}
-            if os.environ.get("TVDB_PIN"):req["pin"]=os.environ["TVDB_PIN"]
+            if os.environ.get("TVDB_PIN"):req["pin"]=os.environ["TVDB_PIN"].strip()
             r=requests.post("https://api4.thetvdb.com/v4/login",json=req,timeout=12)
             r.raise_for_status()
             shared.TVDB_HEADERS={"Authorization":"Bearer "+r.json()["data"]["token"]}
@@ -240,6 +246,8 @@ def main():
                 file="trending-composites/"+k.replace(":","-")+"-"+hashlib.sha256(data).hexdigest()[:16]+".jpg"
                 pending_files[file]=data
                 cards[k]={**record,"file":file,"checked":now}
+    if jobs and all(statuses[r["key"]]=="provider check pending" for r,_ in jobs):
+        raise RuntimeError("Every new artwork check failed; preserved the previous publication")
     result={"schemaVersion":REVISION,"generatedAt":datetime.now(timezone.utc).isoformat(),
             "chartGeneratedAt":manifest["generatedAt"],"cards":cards,"checked":checked,"statuses":statuses}
     print(json.dumps([{"title":r["title"],"status":statuses.get(r["key"])} for r in chart],ensure_ascii=False),flush=True)
