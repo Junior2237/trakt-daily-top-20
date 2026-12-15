@@ -1,12 +1,7 @@
 name: Rex Trending 4K Title Fallback
+# Parked: the Home Screen source now uses poster artwork only.
 on:
   workflow_dispatch:
-  workflow_run:
-    workflows: ["Rex Daily Trending Artwork"]
-    types: [completed]
-  push:
-    branches: [main]
-    paths: [".github/workflows/rex-trending-4k-title-fallback.yml", "scripts/rex_trending_4k_composites.py"]
 permissions:
   contents: read
 concurrency:
@@ -14,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   composite:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    if: ${{ false }}
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
