@@ -15,6 +15,13 @@ PATH = re.compile(r"/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)$", re.I)
 SOURCES = {"movie:1515392":"/uOzMDJN7qnvTWhqA15QWVxk3nvm.jpg","movie:1003596":"/tXNt66khUBZcusc22INKCeGRr4l.jpg","movie:1625106":"/vuxT3TEvzfMB0PCFVt4O4A4DiDL.jpg","movie:791523":"/kTkAxeGZeAPfjMxtb9LOWs6PHfx.jpg","movie:1437511":"/dA58Q4Sw8MG0JqMIZflopT7Y1l1.jpg","tv:103540":"/sAxx25ijwYQ8xsT56wu2IzvIRss.jpg","movie:1389765":"/3yyo3GsKNYKoQ0MHYZGjsLTZyur.jpg","tv:153312":"/v1d3baYqMfyQKxBHXu5Pmu6vTZ3.jpg","movie:1300968":"/Ac56cVxw43dUY7rUIjadk0ro0xt.jpg","movie:1170608":"/eRTve1oMUT3Ofo5Cwi34cAUuUKI.jpg","movie:969681":"/nueaXhQrAjX1mFDowITYCN5OtPC.jpg","movie:1368337":"/jxNQS1uw9Wd7k237zv5AerO0iz8.jpg"}
 SOURCES["tv:324502"] = "/6x0crOma7INCMH1YmrHkYVPtuA2.jpg"
 REVISION = 1
+# Exact still and logo URLs reviewed against a real studio/distributor asset page.
+STUDIO_APPROVALS = {}
+
+def approved(key, record):
+    approval=STUDIO_APPROVALS.get(key)
+    return bool(approval and approval['source']==record.get('source') and approval['logo']==record.get('logo')
+                and approval.get('evidence','').startswith('https://'))
 W,H = 3840,2160
 EARLY = ((.09,.44),(.63,.44),(.09,.22),(.63,.22),(.36,.44),(.36,.23),(.09,.10),(.63,.10))
 
@@ -222,7 +229,8 @@ def main():
         raise RuntimeError("Invalid or stale daily chart")
     prior=shared.get(RAW+BRANCH+"/"+MANIFEST,params={"v":now}) or {}
     if prior.get("schemaVersion")!=REVISION:prior={}
-    cards={k:v for k,v in prior.get("cards",{}).items() if now-v.get("checked",0)<45*86400}
+    cards={k:v for k,v in prior.get("cards",{}).items() if now-v.get("checked",0)<45*86400 and approved(k,v)}
+    candidates={k:v for k,v in prior.get("reviewCandidates",{}).items() if now-v.get("checked",0)<7*86400}
     checked={k:v for k,v in prior.get("checked",{}).items() if now-v.get("at",0)<6*3600}
     jobs=[]; pending_files={}; statuses={}
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
@@ -230,9 +238,9 @@ def main():
             k=row["key"]
             if k in shared.EXCLUDED_TITLES:statuses[k]="excluded";continue
             if shared.native(everyday.get(k,{}).get("native")):statuses[k]="ready-made";continue
-            if k=="movie:1003596":statuses[k]="approved pilot";continue
+            
             if k in cards:statuses[k]="qualified";continue
-            if k in checked:statuses[k]=checked[k]["reason"];continue
+            if k in checked and k not in STUDIO_APPROVALS:statuses[k]=checked[k]["reason"];continue
             jobs.append((row,pool.submit(scan,row)))
         for row,f in jobs:
             k=row["key"]
@@ -243,13 +251,19 @@ def main():
             checked[k]={"at":now,"reason":reason}
             if hit:
                 record,data=hit
+                if not approved(k,record):
+                    candidates[k]={**record,"checked":now}
+                    statuses[k]="candidate only; studio provenance unverified"
+                    checked[k]["reason"]=statuses[k]
+                    continue
+                record["studioEvidence"]=STUDIO_APPROVALS[k]["evidence"]
                 file="trending-composites/"+k.replace(":","-")+"-"+hashlib.sha256(data).hexdigest()[:16]+".jpg"
                 pending_files[file]=data
                 cards[k]={**record,"file":file,"checked":now}
     if jobs and all(statuses[r["key"]]=="provider check pending" for r,_ in jobs):
         raise RuntimeError("Every new artwork check failed; preserved the previous publication")
     result={"schemaVersion":REVISION,"generatedAt":datetime.now(timezone.utc).isoformat(),
-            "chartGeneratedAt":manifest["generatedAt"],"cards":cards,"checked":checked,"statuses":statuses}
+            "chartGeneratedAt":manifest["generatedAt"],"cards":cards,"checked":checked,"statuses":statuses,"reviewCandidates":candidates}
     print(json.dumps([{"title":r["title"],"status":statuses.get(r["key"])} for r in chart],ensure_ascii=False),flush=True)
     publish(result,pending_files)
 
