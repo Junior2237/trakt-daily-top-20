@@ -52,6 +52,21 @@ async function request(url,init={},allowed=[]){
   }
 }
 async function json(url,init){return (await request(url,init)).json();}
+function blobHash(bytes){
+  return createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex');
+}
+async function verifyRosterBlob(sha,expected,headers){
+  if(!/^[0-9a-f]{40}$/.test(sha??'')||blobHash(expected)!==sha)throw Error('Roster upload did not return the expected blob SHA');
+  for(let attempt=0;attempt<4;attempt++){
+    const res=await request(API+'/git/blobs/'+sha,{headers},[404]);
+    if(res.status===404&&attempt<3){await res.body?.cancel();await sleep(500*2**attempt);continue;}
+    if(!res.ok)throw Error('Published roster blob was not available for verification');
+    const obj=await res.json();
+    if(obj.sha!==sha||obj.encoding!=='base64'||typeof obj.content!=='string'||
+      !Buffer.from(obj.content,'base64').equals(expected))throw Error('Published roster bytes do not match the upload');
+    return;
+  }
+}
 async function chart(kind,endpoint,headers){
   const out=[];const seen=new Set();
   for(let page=1;page<=CHART_PAGES;page++){
@@ -74,20 +89,25 @@ async function main(){
   const gh={Authorization:'Bearer '+publish,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'};
   const th={Authorization:'Bearer '+tmdb,Accept:'application/json'};
   const weekOf=monday(Date.now());
-  async function currentManifest(){
-    const res=await request(API+'/contents/'+FILE+'?ref=main',{headers:gh},[404]);
+  async function currentManifest(refresh=''){
+    const res=await request(API+'/contents/'+FILE+'?ref=main'+refresh,{headers:{...gh,'Cache-Control':'no-cache'}},[404]);
     if(res.status===404)return {sha:null,data:null};
     const obj=await res.json();if(!obj.sha||obj.encoding!=='base64'||!obj.content)throw Error('Cannot validate previous roster');
-    return {sha:obj.sha,data:JSON.parse(Buffer.from(obj.content,'base64').toString('utf8'))};
+    const bytes=Buffer.from(obj.content,'base64');
+    return {sha:obj.sha,bytes,data:JSON.parse(bytes.toString('utf8'))};
   }
   const old=await currentManifest();
-  if(old.data?.weekOf===weekOf){console.log('Weekly rotation already published for '+weekOf);return;}
+  if(old.data?.weekOf===weekOf){
+    await verifyRosterBlob(old.sha,old.bytes,gh);
+    console.log('Weekly rotation already published and verified for '+weekOf);
+    return;
+  }
   const info=await json(API+'/git/trees/main',{headers:gh});
   if(!/^[0-9a-f]{40}$/.test(info.sha)||!Array.isArray(info.tree))throw Error('Missing source tree');
   async function official(path){
     const res=await request('https://raw.githubusercontent.com/'+REPO+'/'+info.sha+'/'+path);
     const bytes=Buffer.from(await res.arrayBuffer());
-    const hash=createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex');
+    const hash=blobHash(bytes);
     if(info.tree.find(x=>x.path===path)?.sha!==hash)throw Error('Source hash mismatch: '+path);
     return bytes.toString('utf8');
   }
@@ -112,19 +132,28 @@ async function main(){
   if(!context.appleWeeklyManifest(out))throw Error('Refusing to publish invalid roster');
   const checked=Array.from(await context.appleActiveTopShelfRows([],safe,out),idOf);
   if(checked.join(',')!==out.roster.join(','))throw Error('Published roster does not match the widget');
-  const content=JSON.stringify(out,null,2)+'\n';
-  // Never replace a newer roster. If an ambiguous write succeeded, read back exact bytes.
+  const bytes=Buffer.from(JSON.stringify(out,null,2)+'\n','utf8');
+  const expectedSha=blobHash(bytes);
+  let publishedSha;
+  // The current file SHA prevents overwriting a competing publication.
   try{
     const put=await request(API+'/contents/'+FILE,{method:'PUT',headers:{...gh,'Content-Type':'application/json'},body:JSON.stringify({
-      message:'Refresh weekly Rex Top Shelf rotation '+weekOf,content:Buffer.from(content).toString('base64'),branch:'main',...(old.sha?{sha:old.sha}:{})
+      message:'Refresh weekly Rex Top Shelf rotation '+weekOf,content:bytes.toString('base64'),branch:'main',...(old.sha?{sha:old.sha}:{})
     })},[409,422]);
     if(!put.ok)throw Error('Roster publication conflict: HTTP '+put.status);
+    const receipt=await put.json();
+    publishedSha=receipt.content?.sha;
   }catch(error){
-    const check=await currentManifest();
-    if(JSON.stringify(check.data)!==JSON.stringify(out))throw error;
+    // A lost response or conflict is only recoverable if main has the exact intended file.
+    for(let attempt=0;attempt<4;attempt++){
+      const check=await currentManifest('&verify='+Date.now()+'-'+attempt);
+      if(check.sha===expectedSha&&check.bytes?.equals(bytes)){publishedSha=check.sha;break;}
+      if(check.sha!==old.sha||attempt===3)throw error;
+      await sleep(500*2**attempt);
+    }
   }
-  const verified=await currentManifest();
-  if(JSON.stringify(verified.data)!==JSON.stringify(out))throw Error('Published roster verification failed');
+  // Read the immutable object named by the write, not a possibly stale branch response.
+  await verifyRosterBlob(publishedSha,bytes,gh);
   console.log('WEEKLY_ROSTER_PUBLISHED',weekOf,'prioritized',JSON.stringify(out.priority),'titles',out.roster.length);
 }
 module.exports={monday,refreshRoster,interleave};
