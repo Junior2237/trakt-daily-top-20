@@ -34,7 +34,7 @@ jobs:
           PUBLISH_TOKEN: ${{ secrets.REX_ARTWORK_PUBLISH_TOKEN }}
         run: |
           python3 <<'PY'
-          import os, re, requests, time, json, base64, hashlib, threading, tempfile
+          import os, re, requests, time, json, base64, hashlib, threading, tempfile, random
           import cv2, numpy as np
           from datetime import datetime, timezone
           from concurrent.futures import ThreadPoolExecutor
@@ -82,7 +82,8 @@ jobs:
               payload = {"message":"Refresh automatic face-safe poster selections","branch":"main","sha":original_sha,
                          "content":base64.b64encode(manifest_bytes).decode("ascii")}
               intended_sha = hashlib.sha1(f"blob {len(manifest_bytes)}".encode("ascii") + bytes(1) + manifest_bytes).hexdigest()
-              for attempt in range(4):
+              max_attempts = 6
+              for attempt in range(max_attempts):
                   response = None
                   try:
                       response = requests.put(api, headers=headers, json=payload, timeout=25)
@@ -98,15 +99,19 @@ jobs:
                       if code in (200, 201):
                           return
                       failure = f"HTTP {code}"
-                      can_retry = is_transient(response)
+                      # Other files can be committed to main while this write is in flight.
+                      # A 409 is retryable only if readback confirms our target blob is unchanged.
+                      can_retry = code == 409 or is_transient(response)
                       if not can_retry and code not in (409, 422):
                           hint = "; check publish token access and branch permissions" if code in (401, 403, 404) else ""
                           raise RuntimeError(f"Manifest publish failed ({failure}){hint}")
                   # A failed response may hide a committed write. Never rebase a finished scan.
-                  if can_retry and attempt < 3:
-                      print(f"Manifest publish: {failure}; checking GitHub before retry ({attempt + 2}/4)", flush=True)
+                  if can_retry and attempt + 1 < max_attempts:
+                      print(f"Manifest publish: {failure}; checking GitHub before retry ({attempt + 2}/{max_attempts})", flush=True)
                       wait_to_retry(attempt, response)
-                  live = read_response(api, label="Manifest publish readback", headers=headers, params={"ref":"main"})
+                      if response is not None and response.status_code == 409:
+                          time.sleep(random.uniform(0, 2))
+                  live = read_response(api, label="Manifest publish readback", headers={**headers,"Cache-Control":"no-cache"}, params={"ref":"main"})
                   if live.status_code != 200:
                       raise RuntimeError(f"Manifest publish failed ({failure}); readback HTTP {live.status_code}")
                   live_sha = live.json().get("sha")
@@ -117,7 +122,7 @@ jobs:
                       raise RuntimeError("Manifest changed during this run; refusing to overwrite the newer catalog")
                   if not can_retry:
                       raise RuntimeError(f"Manifest publish failed ({failure}); original catalog is unchanged")
-              raise RuntimeError(f"Manifest publish unavailable after 4 attempts ({failure}); original catalog is unchanged")
+              raise RuntimeError(f"Manifest publish unavailable after {max_attempts} attempts ({failure}); original catalog is unchanged")
 
           cv2.setNumThreads(1)
           MODEL_URL = "https://media.githubusercontent.com/media/opencv/opencv_zoo/f12e12798e8314f7c074a6656816c048dcc95b7a/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
