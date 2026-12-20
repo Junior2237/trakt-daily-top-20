@@ -64,11 +64,45 @@ jobs:
           body=(json.dumps(snapshot,ensure_ascii=False,indent=2)+"\n").encode()
           api="https://api.github.com/repos/Junior2237/rex-poster-test/contents/verified_daily_trakt.json"
           gh={"Authorization":"Bearer "+pub,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
-          old=requests.get(api,headers=gh,params={"ref":"main"},timeout=30)
-          payload={"message":"Publish authenticated daily Trakt membership snapshot","branch":"main","content":base64.b64encode(body).decode()}
-          if old.status_code==200:payload["sha"]=old.json()["sha"]
-          elif old.status_code!=404:raise RuntimeError(f"Snapshot read failed: HTTP {old.status_code}")
-          r=requests.put(api,headers=gh,json=payload,timeout=30)
-          if r.status_code not in (200,201):raise RuntimeError(f"Snapshot publish failed: HTTP {r.status_code}")
-          print("Published 40 verified titles; commit "+r.json()["commit"]["sha"],flush=True)
+          import time
+
+          def read_snapshot():
+              r=requests.get(api,headers=gh,params={"ref":"main"},timeout=12)
+              if r.status_code==404:
+                  return None,None
+              if r.status_code!=200:
+                  raise RuntimeError(f"Snapshot read failed: HTTP {r.status_code}")
+              obj=r.json()
+              return obj["sha"],base64.b64decode(obj["content"]) if obj.get("encoding")=="base64" else None
+
+          def publish_snapshot():
+              original,_=read_snapshot()
+              payload={"message":"Publish authenticated daily Trakt membership snapshot","branch":"main","content":base64.b64encode(body).decode()}
+              if original is not None:
+                  payload["sha"]=original
+              for attempt in range(6):
+                  try:
+                      r=requests.put(api,headers=gh,json=payload,timeout=12)
+                  except (requests.exceptions.ConnectionError,requests.exceptions.Timeout):
+                      failure="connection interrupted"
+                  else:
+                      if r.status_code in (200,201):
+                          print("Published 40 verified titles; commit "+r.json()["commit"]["sha"],flush=True)
+                          return
+                      failure=f"HTTP {r.status_code}"
+                      if r.status_code not in (409,500,502,503,504):
+                          raise RuntimeError(f"Snapshot publish failed: {failure}")
+                  # A response can fail after the write landed. Never replace a different snapshot.
+                  current,live=read_snapshot()
+                  if live==body:
+                      print("Published 40 verified titles; confirmed by GitHub readback",flush=True)
+                      return
+                  if current!=original:
+                      raise RuntimeError("Live snapshot changed during publish; preserved it without overwriting")
+                  if attempt==5:
+                      raise RuntimeError(f"Snapshot publish failed after 6 attempts: {failure}")
+                  print(f"Temporary snapshot write failure ({failure}); retry {attempt+1}/5",flush=True)
+                  time.sleep(2*(attempt+1))
+
+          publish_snapshot()
           PY
