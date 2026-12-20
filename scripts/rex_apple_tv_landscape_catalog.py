@@ -169,13 +169,57 @@ for page in range(1,11):
         if key in seen:continue
         seen.add(key);rows.append(row)
     if page>=data.get("total_pages",10):break
-current=requests.get(API+"/contents/"+FILE,headers=PUB,timeout=25)
-if current.status_code==200:
-    old=current.json();sha=old["sha"]
-    previous=json.loads(base64.b64decode(old["content"]))
-elif current.status_code==404:
-    sha=None;previous={"schemaVersion":1,"posters":{}}
-else:current.raise_for_status()
+# Keep the original blob as a write precondition. Other workflows update this
+# branch independently, so a temporary 409 need not mean this file changed.
+PUBLISH_URL=API+"/contents/"+FILE
+TRANSIENT_GITHUB=(500,502,503,504)
+NETWORK_FAILURE=(requests.exceptions.ConnectionError,requests.exceptions.Timeout)
+
+def read_live_catalog():
+    for attempt in range(3):
+        try:
+            response=requests.get(PUBLISH_URL,headers=PUB,params={"ref":"main"},timeout=12)
+        except NETWORK_FAILURE:
+            if attempt==2:raise
+        else:
+            if response.status_code==404:return None,None
+            if response.status_code==200:
+                obj=response.json()
+                if obj.get("encoding")!="base64" or not obj.get("sha") or not obj.get("content"):
+                    raise RuntimeError("Unable to verify current catalog contents")
+                return obj["sha"],base64.b64decode(obj["content"])
+            if response.status_code not in TRANSIENT_GITHUB or attempt==2:
+                response.raise_for_status()
+                raise RuntimeError("Unexpected catalog read response")
+        time.sleep(2**attempt)
+
+def publish_catalog(original_sha,body):
+    payload={"message":"Refresh independent Apple TV 16:9 titled landscape catalog",
+             "content":base64.b64encode(body).decode(),"branch":"main"}
+    if original_sha is not None:payload["sha"]=original_sha
+    for attempt in range(6):
+        try:
+            response=requests.put(PUBLISH_URL,headers=PUB,json=payload,timeout=15)
+        except NETWORK_FAILURE:
+            reason="interrupted connection"
+        else:
+            if response.status_code in (200,201):
+                return response.json()["commit"]["sha"]
+            reason=f"HTTP {response.status_code}"
+            if response.status_code not in (409,*TRANSIENT_GITHUB):
+                response.raise_for_status()
+                raise RuntimeError("Unexpected catalog write response")
+        live_sha,live_body=read_live_catalog()
+        if live_body==body:return "confirmed by readback"
+        if live_sha!=original_sha:
+            raise RuntimeError("Landscape catalog changed while scanning; preserved the live catalog")
+        if attempt==5:
+            raise RuntimeError(f"Landscape catalog publish failed after 6 attempts: {reason}")
+        print(f"Temporary catalog publish failure ({reason}); retry {attempt+1}/5",flush=True)
+        time.sleep(2*(attempt+1))
+
+sha,live_body=read_live_catalog()
+previous=json.loads(live_body) if live_body is not None else {"schemaVersion":1,"posters":{}}
 posters=previous.get("posters",{})
 # Lock verified artwork independent of the textless registry. Retry unresolved titles.
 def hq(r):
@@ -205,7 +249,6 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             posters[k]=value
         except Exception as e:print("Title audit failed:",type(e).__name__,flush=True)
 out={"schemaVersion":1,"qualityVersion":2,"minimumWidth":1920,"minimumHeight":1080,"minimumDetail":250,"scanPages":10,"generatedAt":datetime.now(timezone.utc).isoformat(),"chart":"tmdb/trending/all/day","providers":["tmdb","tvdb","fanart","tvmaze"],"posters":posters}
-payload={"message":"Refresh independent Apple TV 16:9 titled landscape catalog","content":base64.b64encode((json.dumps(out,indent=2,ensure_ascii=False)+"\n").encode()).decode(),"branch":"main"}
-if sha:payload["sha"]=sha
-r=requests.put(API+"/contents/"+FILE,headers=PUB,json=payload,timeout=60);r.raise_for_status()
-print("Published titled artwork catalog:",r.json()["commit"]["sha"],"verified:",sum(bool(v.get("best")) for v in posters.values()),flush=True)
+body=(json.dumps(out,indent=2,ensure_ascii=False)+"\n").encode()
+result=publish_catalog(sha,body)
+print("Published titled artwork catalog:",result,"verified:",sum(bool(v.get("best")) for v in posters.values()),flush=True)
