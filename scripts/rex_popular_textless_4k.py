@@ -389,11 +389,12 @@ def select_candidate(c):
     return dict(url=url,provider=c["provider"],width=w,height=h,textCheck="clear",textModel="ppocrv3-en",faceCheck="clear",faceRisk=round(f,4),originalDecoded=True,detail=detail),"approved"
 
 def chart(kind,face):
-    rows=[];seen=set();plural="movies" if kind=="movie" else "shows"
+    rows=[];seen=set();source_rank=0;source_head=[];plural="movies" if kind=="movie" else "shows"
     for page in (1,2):
-        data=api(TRAKT+"/"+plural+"/popular",TRAKT_HEADERS,{"page":page,"limit":40})
+        data=api(TRAKT+"/"+plural+"/watched/monthly",TRAKT_HEADERS,{"page":page,"limit":40})
         if not isinstance(data,list):raise RuntimeError("Invalid Popular chart")
         for row in data:
+            source_rank+=1
             subject=row.get("movie" if kind=="movie" else "show",row)
             ids=subject.get("ids") or {}
             ident=ids.get("tmdb")
@@ -404,12 +405,15 @@ def chart(kind,face):
             if not isinstance(ident,int) or ident<=0 or ident in seen:continue
             seen.add(ident)
             key=f"{kind}:{ident}"
+            title=subject.get("title") or subject.get("name") or key
+            if len(source_head)<10:source_head.append({"rank":source_rank,"key":key,"title":title})
             lock=(face.get(key) or {}).get("layouts",{}).get("trending",{})
             if lock.get("textCheck")!="clear" or lock.get("faceCheck")!="clear" or not lock.get("posterPath"):continue
-            rows.append({"key":key,"title":subject.get("title") or subject.get("name") or key})
+            rows.append({"key":key,"title":title,"sourceRank":source_rank})
     # Same 30 verified candidates targeted by Rex; extra headroom for logo and
     # metadata failures without changing order or membership in the widget.
     if not rows:raise RuntimeError("No verified Popular candidates")
+    print("POPULAR_MONTHLY_CHART",kind,json.dumps(source_head,ensure_ascii=False),flush=True)
     return rows[:40]
 
 def scan(row,previous):
@@ -506,7 +510,7 @@ def main():
         if k not in records and valid_record(r.get("artwork")) and len(records)<300:records[k]=r
     for r in result:
         print(r["key"],r["title"],r["status"],json.dumps(r.get("reasons",{})),flush=True)
-    doc={"schemaVersion":1,"policyVersion":1,"generatedAt":datetime.now(timezone.utc).isoformat(),"providerConfig":config,"charts":{k:[r["key"] for r in v] for k,v in targets.items()},"records":records}
+    doc={"schemaVersion":1,"policyVersion":1,"generatedAt":datetime.now(timezone.utc).isoformat(),"chartSource":"trakt-watched-monthly","providerConfig":config,"charts":{k:[r["key"] for r in v] for k,v in targets.items()},"records":records}
     manifest=(json.dumps(doc,ensure_ascii=False,separators=(",",":"))+"\n").encode("utf-8")
     publish_manifest(endpoint,headers,f["sha"],manifest)
     print("POPULAR_4K_PUBLISHED",json.dumps({k:{"checked":len(v),"approved":sum(valid_record(records[r["key"]].get("artwork")) for r in v)} for k,v in targets.items()}),flush=True)
