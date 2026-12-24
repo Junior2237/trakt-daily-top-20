@@ -548,8 +548,8 @@ jobs:
               ("Trending Movies & TV Shows", mixed_rows, 30, True),
               ("Trending Movies", lambda: trakt_rows("movie", chart="trending"), 30, False),
               ("Trending TV Shows", lambda: trakt_rows("tv", chart="trending"), 30, False),
-              ("Popular Movies", lambda: trakt_rows("movie", chart="popular"), 30, False),
-              ("Popular TV Shows", lambda: trakt_rows("tv", chart="popular"), 30, False),
+              ("Popular Movies (Trakt monthly most watched)", lambda: trakt_rows("movie", chart="watched/monthly"), 30, False),
+              ("Popular TV Shows (Trakt monthly most watched)", lambda: trakt_rows("tv", chart="watched/monthly"), 30, False),
           ]
 
           def links(paths, label):
