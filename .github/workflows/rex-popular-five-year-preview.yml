@@ -1,0 +1,52 @@
+name: Rex Popular Five-Year chart comparison
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rex-popular-five-year-preview.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare public chart membership without changing feeds
+        env:
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.parse, datetime
+          year=datetime.datetime.now(datetime.timezone.utc).year
+          years=f"{year-4}-{year}"
+          def fetch(url,headers,params={}):
+              req=urllib.request.Request(url+"?"+urllib.parse.urlencode(params),headers=headers)
+              with urllib.request.urlopen(req,timeout=30) as resp:return json.load(resp)
+          th={"trakt-api-version":"2","trakt-api-key":os.environ["TRAKT_CLIENT_ID"],"Accept":"application/json"}
+          mh={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"],"Accept":"application/json"}
+          trend=[]
+          for page in range(1,4):
+              trend.extend(fetch("https://api.themoviedb.org/3/trending/all/day",mh,{"page":page,"language":"en-US"})["results"])
+          report={"years":years}
+          for plural,kind,subject in [("movies","movie","movie"),("shows","tv","show")]:
+              def rows(chart,extra={}):
+                  data=fetch("https://api.trakt.tv/"+plural+"/"+chart,th,{"page":1,"limit":40,**extra})
+                  out=[]
+                  for row in data:
+                      x=row.get(subject,row)
+                      if x.get("ids",{}).get("tmdb"):
+                          out.append({"id":x["ids"]["tmdb"],"title":x.get("title"),"year":x.get("year")})
+                  assert len(out)>=30, (plural,chart,len(out))
+                  return out
+              pop=rows("popular",{"years":years})
+              monthly=rows("watched/monthly")
+              daily=rows("trending")
+              assert all(year-4<=x["year"]<=year for x in pop if x["year"] is not None)
+              p={x["id"] for x in pop[:30]}
+              m={x["id"] for x in monthly[:30]}
+              td={x["id"] for x in daily[:30]}
+              tm={x["id"] for x in trend if x.get("media_type")==kind}
+              report[kind]={"popular":pop,"overlapMonthly":len(p&m),"overlapTraktTrending":len(p&td),"monthlyOverlapTraktTrending":len(m&td),"overlapTMDBTrendingTop60":len(p&tm),"monthlyOverlapTMDBTrendingTop60":len(m&tm)}
+          print("POPULAR_PREVIEW "+json.dumps(report,ensure_ascii=False))
+          PY
