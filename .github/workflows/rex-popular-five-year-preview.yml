@@ -23,8 +23,8 @@ jobs:
           def fetch(url,headers,params={}):
               req=urllib.request.Request(url+"?"+urllib.parse.urlencode(params),headers=headers)
               with urllib.request.urlopen(req,timeout=30) as resp:return json.load(resp)
-          th={"trakt-api-version":"2","trakt-api-key":os.environ["TRAKT_CLIENT_ID"],"Accept":"application/json"}
-          mh={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"],"Accept":"application/json"}
+          th={"trakt-api-version":"2","trakt-api-key":os.environ["TRAKT_CLIENT_ID"].strip(),"Accept":"application/json"}
+          mh={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
           trend=[]
           for page in range(1,4):
               trend.extend(fetch("https://api.themoviedb.org/3/trending/all/day",mh,{"page":page,"language":"en-US"})["results"])
