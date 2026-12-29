@@ -11,18 +11,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install requests
       - name: Compare public chart membership without changing feeds
         env:
           TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
           TMDB_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
         run: |
           python3 - <<'PY'
-          import json, os, urllib.request, urllib.parse, datetime
+          import json, os, requests, datetime, time
           year=datetime.datetime.now(datetime.timezone.utc).year
           years=f"{year-4}-{year}"
           def fetch(url,headers,params={}):
-              req=urllib.request.Request(url+"?"+urllib.parse.urlencode(params),headers=headers)
-              with urllib.request.urlopen(req,timeout=30) as resp:return json.load(resp)
+              for attempt in range(3):
+                  resp=requests.get(url,headers=headers,params=params,timeout=30)
+                  if resp.ok:return resp.json()
+                  if resp.status_code not in (408,429,500,502,503,504):break
+                  time.sleep(2**attempt)
+              raise RuntimeError(f"Chart request {url} returned {resp.status_code}")
           th={"trakt-api-version":"2","trakt-api-key":os.environ["TRAKT_CLIENT_ID"].strip(),"Accept":"application/json"}
           mh={"Authorization":"Bearer "+os.environ["TMDB_TOKEN"].strip(),"Accept":"application/json"}
           trend=[]
