@@ -202,7 +202,11 @@ jobs:
               else:
                   rows = []
                   for page in (1, 2):
-                      rows.extend(get(TRAKT + "/" + plural + "/" + chart, TRAKT_HEADERS, {"page": page, "limit": 40}) or [])
+                      query = {"page": page, "limit": 40}
+                      if chart == "popular":
+                          year = datetime.now(timezone.utc).year
+                          query["years"] = f"{year - 4}-{year}"
+                      rows.extend(get(TRAKT + "/" + plural + "/" + chart, TRAKT_HEADERS, query) or [])
               return [(kind, row.get("movie" if kind == "movie" else "show", row)) for row in rows]
 
           def daily_candidates(kind,slug):
@@ -548,8 +552,8 @@ jobs:
               ("Trending Movies & TV Shows", mixed_rows, 30, True),
               ("Trending Movies", lambda: trakt_rows("movie", chart="trending"), 30, False),
               ("Trending TV Shows", lambda: trakt_rows("tv", chart="trending"), 30, False),
-              ("Popular Movies (Trakt monthly most watched)", lambda: trakt_rows("movie", chart="watched/monthly"), 30, False),
-              ("Popular TV Shows (Trakt monthly most watched)", lambda: trakt_rows("tv", chart="watched/monthly"), 30, False),
+              ("Popular Movies (Trakt five release years)", lambda: trakt_rows("movie", chart="popular"), 30, False),
+              ("Popular TV Shows (Trakt five release years)", lambda: trakt_rows("tv", chart="popular"), 30, False),
           ]
 
           def links(paths, label):
